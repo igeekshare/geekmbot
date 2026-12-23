@@ -344,6 +344,7 @@ curl -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/setWebhook" \
 
 - **[realadmin/TGbot-D1](https://github.com/realadmin/TGbot-D1)** — 提供了 3.0.5 增强版核心代码、Turnstile 验证、三页合一主小程序、一键自更新与多轮安全审计加固。
 - **[moistrr/TGbot-D1](https://github.com/moistrr/TGbot-D1)** — 原创打造了基于 Cloudflare Workers + D1 的 Telegram 话题双向机器人架构。
+- **[jikssha/telegram_private_chatbot](https://github.com/jikssha/telegram_private_chatbot)** — 提供了验证期消息暂存自动补发、媒体组相册聚合转发、工单软结单、本地随机选择题验证与失效话题清理等功能设计灵感。
 
 <div align="center">
   <sub>如果觉得本项目对你有帮助，欢迎点亮 ⭐ Star，也请一并支持上述上游项目！</sub>
