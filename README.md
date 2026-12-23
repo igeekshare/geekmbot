@@ -59,7 +59,7 @@
     </td>
     <td width="50%">
       <h3>💸 免费跑 · 零服务器</h3>
-      <p>单文件纯 ESM Worker（<a href="worker.js"><code>worker.js</code></a>），零外部依赖，运行在 Cloudflare 免费额度内；内置服务熔断、限流、看门狗与工单结单。</p>
+      <p>单文件纯 ESM Worker（<a href="worker.js"><code>worker.js</code></a>），零外部依赖，运行在 Cloudflare 免费额度内；内置服务熔断、限流、看门狗、工单结单与 <b>Cloudflare 免费额度剩余进度条</b>。</p>
     </td>
   </tr>
 </table>
@@ -187,7 +187,7 @@ flowchart LR
 | `API_BASE` | ⬜ | Text | 自定义 Telegram Bot API 地址（强制 HTTPS，默认 `https://api.telegram.org`） |
 | `CF_ACCOUNT_ID` | ⬜ | Text | 一键自更新：Cloudflare 账号 ID |
 | `CF_WORKER_ID` | ⬜ | Text | 一键自更新：目标 Worker 名称 / ID |
-| `CF_API_TOKEN` | ⬜ | Secret | 一键自更新：使用「编辑 Cloudflare Workers」模板创建的 API Token |
+| `CF_API_TOKEN` | ⬜ | Secret | 一键自更新：使用「编辑 Cloudflare Workers」模板创建的 API Token（追加 `Account Analytics: Read` 权限后，可在数据统计页查看 Cloudflare 免费额度剩余进度条） |
 
 ### 4. 注册 Webhook（关键步骤）
 
@@ -263,6 +263,7 @@ curl -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/setWebhook" \
 
 - **一站式网页管理台**：基础配置、参数开关、选择题题库、文案模板、话题名样式、协管员与豁免名单全量网页化，支持未保存防丢提醒。
 - **访客列表与数据统计**：服务端分页、六视图横滑切换（全部 / 已验证 / 待验证 / 已拉黑 / 被拉黑 / 数据统计）、统计数字下钻二级名单（含已结单）、可拖动浮动搜索胶囊。
+- **Cloudflare 免费额度进度条**：数据统计页内置免费额度剩余进度条与状态徽章（仅主管理员可见），实时呈现 Workers 今日请求、D1 今日读取/写入及当前 D1 数据库容量余量；复用 `CF_API_TOKEN`（追加 `Account Analytics: Read` 权限），内置 3 分钟缓存与 30 秒刷新防抖，每日额度于北京时间 08:00 自动重置。
 - **安全与审计中心**：三页分权签名与按页一键吊销、敏感写操作一次性 Nonce 防重放、90 天管理操作审计日志与结构化 JSON 运行日志。
 
 </details>
