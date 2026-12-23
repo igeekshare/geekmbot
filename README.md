@@ -10,7 +10,7 @@
   <a href="https://workers.cloudflare.com/"><img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?style=flat-square&logo=cloudflareworkers&logoColor=white" alt="Cloudflare Workers" /></a>
   <a href="https://developers.cloudflare.com/d1/"><img src="https://img.shields.io/badge/Database-Cloudflare%20D1-0051C3?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare D1" /></a>
   <a href="https://core.telegram.org/bots/api"><img src="https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?style=flat-square&logo=telegram&logoColor=white" alt="Telegram Bot API" /></a>
-  <img src="https://img.shields.io/badge/Version-v1.8.0-6366F1?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v1.8.1-D43B34?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Server-Zero%20Cost-10B981?style=flat-square" alt="Zero Server Cost" />
 </p>
 
@@ -39,7 +39,7 @@
     </td>
     <td width="50%">
       <h3>📱 三页合一主小程序</h3>
-      <p>通过 BotFather 配置 Main App 后，可直接从聊天列表或机器人资料页打开；集成<b>访客列表、网页管理台、新手引导</b>三页，跟随深浅色主题且自动续期。</p>
+      <p>通过 BotFather 配置 Main App 后，可直接从聊天列表或机器人资料页打开；采用 <b>GEEK 珊瑚红 × PCB 电路</b>品牌视觉，集成<b>访客列表、网页管理台、新手引导</b>三页，支持陶瓷白 / 暗夜硅片双主题切换与自动续期。</p>
     </td>
   </tr>
   <tr>
