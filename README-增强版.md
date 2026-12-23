@@ -5,8 +5,8 @@
 - 🆙 **一键自更新**——菜单点一下自己升级到最新版，不用碰代码、不用开电脑；升级不成功自动退回原样，还能一键回滚。
 - 📱 **主小程序入口**——从聊天列表和机器人资料页直接打开，访客列表、管理台、新手引导三页合一。
 - 🔒 **不存消息正文**——数据库里不落访客的聊天内容，隐私更稳妥。
-- 🛡️ **Cloudflare Turnstile 人机验证**——外加静态问答、顺序点击共三档可选；个别访客过不了验证，发张一次性通行证点开即通过。
-- 🔁 **聊天般自然**——整段、片段引用转发保留原话，消息编辑、表情反应双向同步，删消息连对面一起删，跟真人聊天一个手感。
+- 🛡️ **四档人机验证 + 通行证 + 暂存补发**——Cloudflare Turnstile、顺序点击、随机选择题（内置 15 题 / 可自定义题库）、静态问答四档可选；验证期消息仅暂存 ID、通过后自动补发；个别访客过不了验证，发张一次性通行证点开即通过。
+- 🔁 **聊天般自然**——整段、片段引用转发保留原话，媒体组相册 `copyMessages` 双向聚合转发，消息编辑、表情反应双向同步，删消息连对面一起删，支持工单式 `/close` & `/open` 软结单，跟真人聊天一个手感。
 - 💸 **免费跑**——跑在 Cloudflare 免费额度上，不用买服务器。
 
 本文件说明 3.0.5 增强版的改动与部署差异。增强版源自 realadmin 对原作者 [moistrr/TGbot-D1](https://github.com/moistrr/TGbot-D1) 的 Fork 自用改版，现以 PR 形式回馈原仓库；原项目未附开源许可证，分发与授权事宜见原仓库 Issue #16 的咨询。
@@ -22,6 +22,37 @@
 ## 增强内容
 
 以下按功能主题归类介绍，不再按加入的先后排列；条目标题后的版本号是该功能首次出现的版本。
+
+### v1.8.0 升级增量（Mini App 深度集成版）
+
+本版本在保持「**不落盘任何消息正文/文件、一次性 Nonce 凭据防重放、写操作全审计**」安全底线的前提下，新增 7 项能力并全面融入三页合一主小程序（`/app`）：
+
+1. **验证期间消息暂存 & 通过后自动补发**：
+   - 在 Turnstile / 顺序点击 / 随机选择题模式下，未验证访客直接发送的非 `/start` 消息按 `pendingmsg:<userId>` 暂存（**仅存 `message_id` 数组与时间戳，10 分钟过期**，上限默认 5 条、可在 1–10 之间配置）；
+   - 通过任一验证出口（Turnstile、顺序点击、随机选择题、一次性通行证、设信任）后，原子读删队列、逐条 `copyMessage` 补发入话题并补写 `rxmap` 双向配对，随后发送可配置的补发回执（`pending_replayed_text`，支持 `{count}`）；
+   - 拉黑、重置验证、`/reverify`、删档与超时清扫同步清理暂存队列。
+2. **媒体组（相册 `media_group_id`）双向聚合转发**：
+   - 访客→话题与管理员→访客双向生效（开关 `media_group_merge_enabled`，默认开启）；
+   - 缓冲键 `mgroup:<dir>:<scopeId>:<mediaGroupId>` **仅存 `message_id` 与路由元数据，绝不存 caption 与 file_id**，经 `ctx.waitUntil` 延迟约 1.8 秒后 CAS 抢占并调用 `copyMessages`（复数）高保真整组转发，按返回数组逐条补齐 `rxmap` 双向配对；异常自动降级逐条 `copyMessage` 不丢图，日常数据库清扫顺手清理超过 5 分钟的过期缓冲键。
+3. **工单式软关闭 / 结单系统（`/close` & `/open`）**：
+   - D1 `users` 表自动幂等迁移 `is_closed INTEGER NOT NULL DEFAULT 0`（已加入 `USER_UPDATE_FIELDS` 与 `normalizeUser`）；
+   - 新增话题命令 `/close`、`/open`（管理员与协管员可用），同步调用 `closeForumTopic` / `reopenForumTopic` 并下发可配置文案 `chat_closed_text` / `chat_reopened_text`（结单期间访客发消息按 3 分钟节流提示且不转发，重开提示在访客下次发消息时自动撤回）；
+   - 监听 `forum_topic_closed` / `forum_topic_reopened` 服务消息：可在管理台设置 `topic_close_behavior` 为 `reopen`（自动重开，默认）或 `close_chat`（关闭即结单）；
+   - Mini App 访客列表（`/users`）新增 `🔒 已结单` 状态徽章、`🔒 结单 / 🔓 重开` 按钮（走 `usrlist` 作用域 `close` Nonce + 审计），数据统计总览新增「已结单」卡片计数并支持下钻至二级名单（`state=closed` / `filter=closed`）。
+4. **第 4 档验证方式 —— 本地随机选择题（`choice`）**：
+   - `verify_mode` 新增 `'choice'`，内置 15 道中文常识默认题库，支持自定义题库（`choice_questions`，上限 50 题，每题 2–3 个不重复干扰项）；
+   - 采用 2×2 内联键盘与索引回调 `ch:<token>:<idx>`（选项随机洗牌），`choice:<userId>` 5 分钟过期并绑定当前验证消息槽位，复用 `quizlock:<uid>` 防穷举锁定；答错原地换新题，答对统一收尾并触发暂存消息补发；
+   - Mini App 管理台（`/panel`）选择「随机选择题验证」时自动展开「📋 随机选择题题库管理」面板（查看、新增、删除、一键恢复内置题库，全走 `config_list` Nonce + CAS 更新 + 审计）。
+5. **失效话题巡检清理工具（Mini App + `/cleanup`）**：
+   - 新增 `POST /api/maintenance/cleanup-topics`（仅主管理员、需 `cleanup_topics` 一次性 Nonce、写审计日志）与群命令 `/cleanup`（支持管理群通用话题 General 与任意访客话题）；
+   - 按 `user_id` 游标分批（每批 15 人）采用无副作用的 `editForumTopic` 探测（不在群内发探测消息闪屏），遇 `isTopicInvalidError` 清理孤儿 `topic_id` 与 `info_card_message_id`（保留访客档案与备注）；遇 429 自动暂停并返回 `nextCursor` 供在管理台继续下一批，绝不误删有效或已关闭话题。
+6. **补齐 `/trust`、`/untrust` 话题命令 & 访客未知 `/` 命令拦截**：
+   - 新增话题命令 `/trust [访客ID]`、`/untrust [访客ID]`（仅主管理员可用，未验证设信任直接通过并触发暂存补发，刷新资料卡并写审计日志），并全部注册进接待群 `topicCommands` 菜单；
+   - 新增管理台开关 `ignore_visitor_slash_cmd`（默认 `false`），开启后静默丢弃普通访客发送的非 `/start` 的 `/` 开头命令。
+7. **工程增强、内置指南与文档同步**：
+   - 支持可选环境变量 `API_BASE`（默认 `https://api.telegram.org`，自动去尾斜杠、`http://` 升级 `https://` 并做 `new URL` 合法性校验，非法时记录 warn 日志并回退默认地址）；
+   - 新增轻量单行结构化 JSON 日志函数 `logEvent(level, event, meta)`（严格脱敏、不打印聊天正文或密钥）；
+   - `NON_IDEMPOTENT_METHODS` 加入 `'copyMessages'`；内置 `/guide` 页面同步更新四档验证、暂存补发、相册聚合、结单、新命令、题库与巡检说明；`BOT_VERSION` 升级至 `v1.8.0`。
 
 ### 验证与通行证
 
@@ -215,7 +246,7 @@
     - 一键更新确认当场完成（v1.7.4）：确认不再靠后续消息接力推进——新版切换后，确认通常当场完成，卡片随即变成「更新完成」；万一当场没有确认完，卡片会如实提示完成办法：给机器人发任意一条消息、或打开「检查更新」，即可完成确认，不会再停在「确认中」让人干等。
     - 一键更新未确认会提前告知时限（v1.7.5）：万一当场没有确认完，机器人会另发一条消息，讲明最晚要在什么时间前确认、逾期仍未确认就判定本次更新失败并自动切回上一版，不会一声不吭地停在「确认中」；这条消息只发一次，发送被中断时会在之后的互动里、赶在到点前补发。
     - 检查更新改走网页通道（v1.7.0）：版本发现不再依赖易被限流的接口，改走 github.com 网页通道；检查失败时，卡上会带括号写明失败原因（如「GitHub 返回 403」），方便判断是稍后重试还是网络问题。
-    - 命令菜单按身份分开注册（v1.6.3）：访客在私聊里点开菜单只看得到 `/start`；主管理员在自己的私聊里另有 `/testverify`、`/version`、`/panel`（主管理员直达网页管理台，v1.2.3）、`/pause`、`/resume`；话题命令 `/ban`、`/unban`、`/delete`、`/clear`、`/terminate`、`/card`、`/reverify`、`/note`、`/notedelete`、`/pause`、`/resume` 只出现在接待群里。`/help` 命令已下线（v1.6.3）：它和 /start 效果重复，手打 /help 会按普通消息处理。
+    - 命令菜单按身份分开注册（v1.6.3；v1.8.0 扩充）：访客在私聊里点开菜单只看得到 `/start`；主管理员在自己的私聊里另有 `/testverify`、`/version`、`/panel`（主管理员直达网页管理台，v1.2.3）、`/pause`、`/resume`；话题命令 `/ban`、`/unban`、`/close`、`/open`、`/trust`、`/untrust`、`/cleanup`、`/delete`、`/clear`、`/terminate`、`/card`、`/reverify`、`/note`、`/notedelete`、`/pause`、`/resume` 只出现在接待群里。`/help` 命令已下线（v1.6.3）：它和 /start 效果重复，手打 /help 会按普通消息处理。
 
 ## 与原版部署的差异
 
@@ -230,5 +261,6 @@
 3. 机器人需要群组管理员的「删除消息」权限（整段对话清空、/delete 连带删除与清掉早期版本留下的旧编辑标记要用）；置顶、删除话题等权限同原版教程。
 4. 主小程序入口（v1.7.0）：部署完成后，在 BotFather 里依次进入 /mybots → 选自己的机器人 → Bot Settings → Main App，填入自己 Worker 域名下的 /app 地址（即 `https://<自己的 Worker 域名>/app`）。每个机器人都要各自填一遍；填好后即可从 Telegram 聊天列表 / 机器人资料页点「打开」进入小程序（访客列表、网页管理台、新手引导三页一壳、顶部页签切换）。不填也不影响主菜单签名链接这条原有打开方式。
 5. 一键自更新的启用（可选，v1.7.0）：给 Worker 加三个绑定——`CF_ACCOUNT_ID`（普通变量，填自己的 Cloudflare 账号 ID）、`CF_WORKER_ID`（普通变量，填本 Worker 的 ID）与 `CF_API_TOKEN`（机密，值是部署者自己在 Cloudflare 用「编辑 Cloudflare Workers」模板新建、只授权自己账号的一枚 API 令牌）。配齐后检查更新卡会显示「自更新：就绪」并出现一键更新按钮；不配不影响使用，卡上只会显示「自更新：未配置」。
+6. 自定义 Telegram Bot API 地址（可选，v1.8.0）：可添加环境变量 `API_BASE`（如反代或自建 Bot API Server 地址，强制 HTTPS，默认 `https://api.telegram.org`）。非法地址会自动记 warn 日志并回退默认地址。
 
 其余部署步骤（建 D1、建 Worker、粘贴代码、绑定变量）与原版教程完全一致，细节见部署教程-增强版。
