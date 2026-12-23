@@ -10,7 +10,7 @@
   <a href="https://workers.cloudflare.com/"><img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?style=flat-square&logo=cloudflareworkers&logoColor=white" alt="Cloudflare Workers" /></a>
   <a href="https://developers.cloudflare.com/d1/"><img src="https://img.shields.io/badge/Database-Cloudflare%20D1-0051C3?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare D1" /></a>
   <a href="https://core.telegram.org/bots/api"><img src="https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?style=flat-square&logo=telegram&logoColor=white" alt="Telegram Bot API" /></a>
-  <img src="https://img.shields.io/badge/Core-3.0.5%20%E5%A2%9E%E5%BC%BA%E7%89%88%20(v1.7.6)-6366F1?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Core-3.0.5%20%E5%A2%9E%E5%BC%BA%E7%89%88%20(v1.8.0)-6366F1?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Server-Zero%20Cost-10B981?style=flat-square" alt="Zero Server Cost" />
 </p>
 
@@ -50,12 +50,12 @@
   </tr>
   <tr>
     <td width="50%">
-      <h3>🛡️ 三档人机验证 + 通行证</h3>
-      <p>支持 <b>Cloudflare Turnstile</b>、<b>顺序点击（3×3 Emoji）</b>、<b>静态问答（防穷举锁定）</b> 三档验证；个别访客验证受阻时，可签发绑定本人的<b>一次性通行证</b>。</p>
+      <h3>🛡️ 四档人机验证 + 通行证 + 暂存补发</h3>
+      <p>支持 <b>Cloudflare Turnstile</b>、<b>顺序点击（3×3 Emoji）</b>、<b>随机选择题（内置 15 题 / 支持自定义题库）</b>、<b>静态问答（防穷举锁定）</b> 四档验证；验证期间发送的普通消息仅暂存 <code>message_id</code>，通过后自动补发；个别访客验证受阻时可签发<b>一次性通行证</b>。</p>
     </td>
     <td width="50%">
       <h3>🔁 聊天般自然的双向体验</h3>
-      <p>每位访客映射至管理群独立话题（Topic），支持整段/片段引用转发、消息编辑原地同步（附 <code>✍🏼已编辑</code> 标识）、双向表情反应与 <code>/delete</code> 连带删消息。</p>
+      <p>每位访客映射至管理群独立话题（Topic），支持整段/片段引用转发、<b>媒体组（相册）<code>copyMessages</code> 双向聚合转发</b>、消息编辑原地同步（附 <code>✍🏼已编辑</code> 标识）、双向表情反应与 <code>/delete</code> 连带删消息。</p>
     </td>
   </tr>
   <tr>
@@ -188,6 +188,7 @@ flowchart LR
 | `TURNSTILE_SECRET_KEY` | ⬜ | Secret | Cloudflare Turnstile 服务端密钥（启用 Turnstile 验证时填写） |
 | `LINK_SECRET` | ⬜ | Secret | 网页签名链接专用密钥（不填则默认复用 `WEBHOOK_SECRET`） |
 | `PUBLIC_URL` | ⬜ | Text | 自定义访问域名，用于覆盖自动推导的 Worker 地址 |
+| `API_BASE` | ⬜ | Text | 自定义 Telegram Bot API 地址（如反代或自建 Bot API Server，强制 HTTPS，默认 `https://api.telegram.org`） |
 | `CF_ACCOUNT_ID` | ⬜ | Text | 启用**一键自更新**时填写：Cloudflare 账号 ID |
 | `CF_WORKER_ID` | ⬜ | Text | 启用**一键自更新**时填写：当前 Worker 名称/ID |
 | `CF_API_TOKEN` | ⬜ | Secret | 启用**一键自更新**时填写：具备「编辑 Cloudflare Workers」权限的 API Token |
@@ -216,20 +217,23 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<你的Worker域�
 ## ⚙️ 功能全景
 
 <details open>
-<summary><b>🛡️ 验证体系与一次性通行证</b></summary>
+<summary><b>🛡️ 验证体系、暂存补发与一次性通行证</b></summary>
 
-- **三种验证方式自由切换**：
+- **四档验证方式自由切换**：
   - **Cloudflare Turnstile**：HMAC 签名验证页、绑定访客 Telegram 身份与 `hostname` 严格校验、链接有效期可调。
   - **顺序点击验证**：3×3 Emoji 按钮盘，无需跳转网页与 Turnstile 密钥，每步洗牌防脚本。
+  - **随机选择题验证（v1.8.0）**：2×2 按钮单选（选项随机洗牌），内置 15 道中文常识默认题库，支持在 Mini App 管理台可视化增删自定义题库（上限 50 题）与一键恢复内置题库；答错原地换题并共用防穷举锁定。
   - **静态问答验证**：支持自定义问答与防穷举锁定（连错阈值与锁定时长均可调）。
+- **验证期消息暂存与自动补发（v1.8.0）**：在 Turnstile / 顺序点击 / 随机选择题模式下，未验证访客直接发送的普通消息仅暂存 `message_id`（不存正文，默认最多 5 条、10 分钟内有效），验证通过后自动按序补发至访客话题并下发回执（开关、上限与文案均可在管理台配置）。
 - **一次性通行证**：主管理员可在访客列表直接向待验证访客签发绑定本人的临时通行证，用后即焚。
 - **验证调试与清理**：支持 `/testverify` 无痕自测与 `/reverify` 重置验证；验证流程产生的临时消息与 `/start` 命令自动清理，保持对话清爽。
 
 </details>
 
 <details>
-<summary><b>🔁 消息转发、编辑与表情同步</b></summary>
+<summary><b>🔁 消息转发、相册聚合、编辑与表情同步</b></summary>
 
+- **媒体组（相册）双向聚合转发（v1.8.0）**：访客与管理员双方发送的多图/视频相册在短暂聚合（约 1.8 秒）后采用 `copyMessages` 原样保持排版转发，并按返回结果逐条写入 `rxmap` 双向配对（**不存说明文字与文件 ID**）；失败时自动降级逐条补发不丢图，可在管理台开关。
 - **整段与片段引用保留**：双向转发自动换算消息配对关系，保留回复引用及框选的局部文字引用。
 - **消息编辑原地同步**：双方修改文字、媒体说明或替换媒体时原地更新对侧副本，并自动附上不可伪造的 `✍🏼已编辑` 内联标记；原地编辑失败时智能回退，绝不丢消息。
 - **表情反应双向同步**：支持普通 Emoji 贴/取消反应同步，兼容匿名管理员与付费星标反应。
@@ -241,7 +245,10 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<你的Worker域�
 <summary><b>👥 访客管理、备注、信任与群安全</b></summary>
 
 - **管理员私有备注**：使用 `/note` 或在网页列表编辑访客备注，自动同步至话题资料卡与话题标题前缀（如 `备注｜昵称 (ID)`），支持按备注搜索。
-- **信任例外开关**：开启「🤝 信任」即可为指定访客豁免验证、转发限流、类型过滤、关键词拦截与超时清理。
+- **工单式软结单（v1.8.0）**：支持话题命令 `/close`、`/open` 与 Mini App 访客列表「🔒 结单 / 🔓 重开」按钮，结单时同步关闭话题并通知访客（结单期间访客发新消息按 3 分钟节流提示且不转发）；管理台可配置手动关闭话题时是「自动重开（默认）」还是「关闭即结单」。
+- **失效话题巡检清理（v1.8.0）**：提供 Mini App 管理台「🧹 失效话题巡检」分批探测工具与主管理员 `/cleanup` 群命令，无副作用识别并清理群内已被手动删除的孤儿话题映射（保留访客档案与备注）。
+- **信任例外开关**：开启「🤝 信任」即可为指定访客豁免验证、转发限流、类型过滤、关键词拦截与超时清理（支持话题命令 `/trust`、`/untrust`、资料卡按钮与网页访客列表操作）。
+- **静默拦截访客未知 `/` 命令（v1.8.0）**：管理台可选开启，静默丢弃普通访客发送的非 `/start` 的 `/` 命令，避免误发进话题。
 - **拉黑联动与重验**：支持话题命令、资料卡、网页列表与关键词自动触发五路统一拉黑；访客主动拉黑机器人时即时提醒并自动重置验证状态。
 - **超时自动清理**：支持温和版（超期改回待验证，保留档案与话题）与彻底删档版双策略叠加。
 - **管理群成员看门狗**：非授权账号进入管理群或机器人掉权时立即私聊告警全体主管理员，支持配置白名单豁免与成员数基线对账。
@@ -260,10 +267,10 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<你的Worker域�
 <details>
 <summary><b>📱 主小程序、网页管理台与安全审计</b></summary>
 
-- **全量网页化配置**：告别繁琐的聊天按钮翻页，基础配置、参数开关、14+ 项文案模板、话题名样式、协管员与豁免名单均在管理台一站式完成。
-- **访客列表与数据统计**：服务端游标/页码分页、六视图横滑切换（全部 / 已验证 / 待验证 / 已拉黑 / 被拉黑 / 数据统计）、九项统计数字点击下钻二级名单、浮动搜索胶囊与位置记忆。
+- **全量网页化配置**：告别繁琐的聊天按钮翻页，基础配置、参数开关（含暂存补发、相册聚合、话题关闭联动、拦截访客未知 `/` 命令）、随机选择题题库管理、22 项文案模板、话题名样式、协管员与豁免名单均在管理台一站式完成。
+- **访客列表与数据统计**：服务端游标/页码分页、六视图横滑切换（全部 / 已验证 / 待验证 / 已拉黑 / 被拉黑 / 数据统计）、访客卡片「🔒 已结单」徽章与结单/重开按钮、十项统计数字点击下钻二级名单（含已结单）、浮动搜索胶囊与位置记忆。
 - **内置新手引导**：11 章节小白向使用指南内置于机器人网页与主小程序，随时查阅。
-- **安全与审计中心**：支持按页面一键吊销已发出的签名链接、敏感操作一次性凭据防重放、90 天管理操作审计日志（支持按管理员/动作/目标筛选）。
+- **安全与审计中心**：支持按页面一键吊销已发出的签名链接、失效话题分批巡检清理、敏感操作一次性凭据防重放、90 天管理操作审计日志（支持按管理员/动作/目标筛选，含结构化 JSON 运行日志）。
 
 </details>
 
@@ -291,6 +298,10 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<你的Worker域�
 | `/note <内容>` | 为当前话题访客添加或修改管理员备注（不带内容则查看） |
 | `/notedelete` | 删除当前访客备注 |
 | `/ban` / `/unban` | 拉黑或解除拉黑当前访客 |
+| `/close` / `/open` | 关闭当前访客对话（工单结单）或重新开启对话，同步开关话题 |
+| `/trust [用户ID]` | 将当前访客设为信任访客（仅主管理员，未验证者直接通过并补发暂存消息） |
+| `/untrust [用户ID]` | 取消当前访客的信任标记（仅主管理员） |
+| `/cleanup` | 分批巡检并清理群内已删除的失效话题映射（仅主管理员，通用话题也可发） |
 | `/reverify` | 重置当前访客为待验证状态（连带撤销信任） |
 | `/card [用户ID]` | 重新生成当前话题资料卡，或重新绑定指定用户 ID |
 | `/delete` | 回复某条消息发送，连带删除话题副本与访客私聊消息 |
@@ -304,7 +315,7 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<你的Worker域�
 
 | 文件 | 用途 | 推荐度 |
 | :--- | :--- | :---: |
-| [`TGbot-D1创新版本3.0.5-增强版.js`](TGbot-D1创新版本3.0.5-增强版.js) | **主力增强版 Worker 核心代码（v1.7.6）**，包含全部新特性与十轮安全审计加固 | ⭐ 推荐 |
+| [`TGbot-D1创新版本3.0.5-增强版.js`](TGbot-D1创新版本3.0.5-增强版.js) | **主力增强版 Worker 核心代码（v1.8.0）**，包含全部新特性与十轮安全审计加固 | ⭐ 推荐 |
 | [`部署教程-增强版.md`](部署教程-增强版.md) | 专为增强版编写的小白向完整部署指南 | ⭐ 必读 |
 | [`README-增强版.md`](README-增强版.md) | 增强版完整更新日志与各版本详细功能说明 | 📘 参考 |
 | [`TGbot-D1创新版本3.0.5.js`](TGbot-D1创新版本3.0.5.js) | 上游原版 3.0.5 创新版本代码（未改动保留） | 历史归档 |
@@ -346,7 +357,7 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<你的Worker域�
 <details>
 <summary><b>4. 在话题群里关闭话题等于拉黑访客吗？</b></summary>
 
-不等于。如果访客未被拉黑，再次发消息时机器人会自动重新打开话题继续投递。如需禁止对方发消息，请使用 `/ban`、资料卡按钮或访客列表中的拉黑开关。
+不等于。默认行为（`reopen`）下，如果访客未被拉黑，再次发消息时机器人会自动重新打开话题继续投递；如需将「关闭话题」联动为工单结单（暂拒收新消息并提示访客），可在 Mini App 网页管理台将「手动关闭话题时的联动行为」切换为「关闭即结单」（`close_chat`）。如需彻底禁止对方发消息，请使用 `/ban`、资料卡按钮或访客列表中的拉黑开关。
 
 </details>
 

@@ -141,7 +141,20 @@ const DEFAULTS = {
   enable_sticker_forwarding: 'true',
   enable_user_forwarding: 'true',
   enable_group_forwarding: 'true',
-  enable_channel_forwarding: 'true'
+  enable_channel_forwarding: 'true',
+
+  pending_replay_enabled: 'true',
+  pending_max_msgs: '5',
+  pending_replayed_text:
+    '📩 刚才的 {count} 条消息已帮您送达。',
+  media_group_merge_enabled: 'true',
+  topic_close_behavior: 'reopen',
+  chat_closed_text:
+    '🚫 当前对话已被管理员关闭，暂无法发送新消息。',
+  chat_reopened_text:
+    '✅ 管理员已重新开启对话，现在可以继续发送消息了。',
+  choice_questions: '[]',
+  ignore_visitor_slash_cmd: 'false'
 };
 
 const LIMITS = {
@@ -154,8 +167,94 @@ const LIMITS = {
   pause_reply_text: 500,
   auto_reply_pattern: 200,
   auto_reply_response: 4000,
-  filter_text: 5000
+  filter_text: 5000,
+  choice_question: 300,
+  choice_option: 60,
+  choice_questions_max: 50
 };
+
+const DEFAULT_CHOICE_QUESTIONS = [
+  { q: '一年共有多少个季节？', a: '4 个', wrong: ['2 个', '3 个', '5 个'] },
+  { q: '以下哪种动物属于哺乳动物？', a: '海豚', wrong: ['鲨鱼', '企鹅', '鳄鱼'] },
+  { q: '太阳从哪个方向升起？', a: '东方', wrong: ['西方', '南方', '北方'] },
+  { q: '水的化学式是什么？', a: 'H₂O', wrong: ['CO₂', 'O₂', 'NaCl'] },
+  { q: '中国传统节日“中秋节”在农历几月十五？', a: '八月', wrong: ['五月', '七月', '九月'] },
+  { q: '以下哪个星球离太阳最近？', a: '水星', wrong: ['金星', '火星', '木星'] },
+  { q: '一天有多少小时？', a: '24 小时', wrong: ['12 小时', '18 小时', '36 小时'] },
+  { q: '以下哪种颜色不属于光的三原色？', a: '黄色', wrong: ['红色', '绿色', '蓝色'] },
+  { q: '正常标准大气压下，水的沸点是多少摄氏度？', a: '100°C', wrong: ['80°C', '90°C', '120°C'] },
+  { q: '一周有多少天？', a: '7 天', wrong: ['5 天', '6 天', '8 天'] },
+  { q: '三角形的内角和是多少度？', a: '180°', wrong: ['90°', '270°', '360°'] },
+  { q: '以下哪项是地球的天然卫星？', a: '月球', wrong: ['火星', '木卫二', '北极星'] },
+  { q: '人体最大的器官是什么？', a: '皮肤', wrong: ['心脏', '肝脏', '肺'] },
+  { q: '以下哪个季节通常天气最寒冷（北半球）？', a: '冬季', wrong: ['春季', '夏季', '秋季'] },
+  { q: '在国际单位制中，长度的基本单位是什么？', a: '米', wrong: ['千克', '秒', '升'] }
+];
+
+function parseChoiceQuestions(raw) {
+  const arr = Array.isArray(raw)
+    ? raw
+    : safeJsonParse(raw, []);
+
+  if (!Array.isArray(arr)) {
+    return [];
+  }
+
+  const out = [];
+
+  for (const item of arr) {
+    if (out.length >= LIMITS.choice_questions_max) {
+      break;
+    }
+
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+
+    const q = String(item.q ?? '').trim();
+    const a = String(item.a ?? '').trim();
+
+    if (
+      !q ||
+      !a ||
+      q.length > LIMITS.choice_question ||
+      a.length > LIMITS.choice_option ||
+      !Array.isArray(item.wrong)
+    ) {
+      continue;
+    }
+
+    const seen = new Set([a]);
+    const wrong = [];
+
+    for (const wRaw of item.wrong) {
+      if (typeof wRaw !== 'string') {
+        continue;
+      }
+
+      const w = wRaw.trim();
+
+      if (
+        !w ||
+        w.length > LIMITS.choice_option ||
+        seen.has(w)
+      ) {
+        continue;
+      }
+
+      seen.add(w);
+      wrong.push(w);
+    }
+
+    if (wrong.length < 2 || wrong.length > 3) {
+      continue;
+    }
+
+    out.push({ q, a, wrong });
+  }
+
+  return out;
+}
 
 const TOPIC_LOCK_TIMEOUT_SECONDS = 30;
 const DATABASE_RETENTION_SECONDS = 90 * 24 * 60 * 60;
@@ -163,6 +262,7 @@ const DATABASE_RETENTION_SECONDS = 90 * 24 * 60 * 60;
 const USER_UPDATE_FIELDS = new Set([
   'user_state',
   'is_blocked',
+  'is_closed',
   'block_count',
   'topic_id',
   'info_card_message_id',
@@ -267,6 +367,26 @@ async function ensureBotCommands(env) {
     {
       command: 'resume',
       description: '恢复机器人服务'
+    },
+    {
+      command: 'close',
+      description: '关闭当前访客对话（结单）'
+    },
+    {
+      command: 'open',
+      description: '重新开启当前访客对话'
+    },
+    {
+      command: 'trust',
+      description: '设为信任访客（仅主管理员）'
+    },
+    {
+      command: 'untrust',
+      description: '取消访客信任（仅主管理员）'
+    },
+    {
+      command: 'cleanup',
+      description: '巡检清理已删除的话题映射（仅主管理员）'
     }
   ];
 
@@ -375,6 +495,90 @@ function isMessageNotModifiedError(error) {
 function toBoolText(value, defaultValue = true) {
   if (typeof value !== 'string') return defaultValue;
   return value.toLowerCase() === 'true';
+}
+
+// 结构化 JSON 日志：单行输出，绝不打印聊天正文或密钥。
+function logEvent(level, event, meta = {}) {
+  const safeLevel =
+    level === 'error' || level === 'warn' || level === 'info'
+      ? level
+      : 'info';
+
+  const payload = {
+    ts: new Date().toISOString(),
+    level: safeLevel,
+    event: String(event || 'event'),
+    ...(meta && typeof meta === 'object' && !Array.isArray(meta)
+      ? meta
+      : {})
+  };
+
+  let line;
+
+  try {
+    line = JSON.stringify(payload);
+  } catch {
+    line = JSON.stringify({
+      ts: payload.ts,
+      level: safeLevel,
+      event: payload.event,
+      meta_unserializable: true
+    });
+  }
+
+  if (safeLevel === 'error') {
+    console.error(line);
+  } else if (safeLevel === 'warn') {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
+
+const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
+let currentTelegramApiBase = DEFAULT_TELEGRAM_API_BASE;
+
+function resolveTelegramApiBase(raw) {
+  const trimmed = String(raw ?? '').trim().replace(/\/+$/, '');
+
+  if (!trimmed) {
+    return DEFAULT_TELEGRAM_API_BASE;
+  }
+
+  const candidate = trimmed.toLowerCase().startsWith('http://')
+    ? `https://${trimmed.slice(7)}`
+    : trimmed;
+
+  try {
+    const parsed = new URL(candidate);
+
+    if (
+      parsed.protocol !== 'https:' ||
+      !parsed.hostname ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      logEvent('warn', 'invalid_api_base_fallback', {
+        reason: 'unsupported_url_format'
+      });
+
+      return DEFAULT_TELEGRAM_API_BASE;
+    }
+
+    const path = parsed.pathname.replace(/\/+$/, '');
+
+    return `${parsed.origin}${path}`;
+  } catch {
+    logEvent('warn', 'invalid_api_base_fallback', {
+      reason: 'url_parse_error'
+    });
+
+    return DEFAULT_TELEGRAM_API_BASE;
+  }
+}
+
+function setTelegramApiBase(raw) {
+  currentTelegramApiBase = resolveTelegramApiBase(raw);
 }
 
 // 展示时区（资料卡 / 更新状态行等的渲染时区）：
@@ -629,6 +833,7 @@ function validateEnvironment(env) {
 const NON_IDEMPOTENT_METHODS = new Set([
   'sendMessage',
   'copyMessage',
+  'copyMessages',
   'createForumTopic'
 ]);
 
@@ -648,7 +853,7 @@ async function telegramApi(
 
   const mayRetry = !NON_IDEMPOTENT_METHODS.has(method);
   const url =
-    `https://api.telegram.org/bot${token}/${method}`;
+    `${currentTelegramApiBase}/bot${token}/${method}`;
 
   let response;
 
@@ -900,6 +1105,7 @@ async function dbMigrate(env) {
       user_id TEXT PRIMARY KEY NOT NULL,
       user_state TEXT NOT NULL DEFAULT 'new',
       is_blocked INTEGER NOT NULL DEFAULT 0,
+      is_closed INTEGER NOT NULL DEFAULT 0,
       is_muted INTEGER NOT NULL DEFAULT 0,
       block_count INTEGER NOT NULL DEFAULT 0,
       topic_id TEXT,
@@ -1022,6 +1228,12 @@ async function dbMigrate(env) {
     env,
     'search_username',
     'TEXT'
+  );
+
+  await ensureUserColumn(
+    env,
+    'is_closed',
+    'INTEGER NOT NULL DEFAULT 0'
   );
 
   await ensureAuditColumn(
@@ -1161,6 +1373,7 @@ async function cleanupDatabase(env) {
       () => cleanupReverifyExpiredUsers(env, now),
       () => cleanupStaleMenuTracks(env),
       () => sweepEphemeralNotices(env),
+      () => sweepStaleMediaGroups(env),
       () => cleanupOldAuditRows(env),
       () => sweepExpiredNonces(env),
       () => sweepStaleUpdateClaims(env),
@@ -1538,6 +1751,26 @@ async function cleanupExpiredUsers(env, now) {
 
     await dbConfigDelete(
       `seq:${userId}`,
+      env
+    );
+
+    await dbConfigDelete(
+      `choice:${userId}`,
+      env
+    );
+
+    await clearPendingVisitorMessages(
+      env,
+      userId
+    );
+
+    await dbConfigDelete(
+      `closedhint:${userId}`,
+      env
+    );
+
+    await dbConfigDelete(
+      `closenotice:${userId}`,
       env
     );
 
@@ -2075,6 +2308,7 @@ function normalizeUser(user) {
   return {
     ...user,
     is_blocked: Number(user.is_blocked) === 1,
+    is_closed: Number(user.is_closed) === 1,
     is_trusted: Number(user.is_trusted) === 1,
     relay_exempt:
       Number(user.relay_exempt) === 1,
@@ -4524,6 +4758,27 @@ async function relayUserMessageToTopic(
       copyResult?.message_id || null;
   } catch (error) {
     if (isTopicClosedError(error)) {
+      const closeBehavior = await getConfig(
+        'topic_close_behavior',
+        env,
+        'reopen'
+      );
+
+      if (closeBehavior === 'close_chat') {
+        await applyChatCloseState(
+          env,
+          userId,
+          true,
+          {
+            syncTopic: false,
+            notifyVisitor: true,
+            topicId
+          }
+        );
+
+        return;
+      }
+
       // 话题只是被手动关闭：重开原话题后重投一次，
       // 不把「关闭」当「失效」去新建一个话题顶替。
       // 重开或重投失败时异常自然上抛，由调用方走
@@ -5918,6 +6173,12 @@ async function handleStart(
       env,
       true
     );
+  } else if (mode === 'choice') {
+    await sendChoicePrompt(
+      chatId,
+      env,
+      true
+    );
   } else {
     const verificationQuestion =
       await getConfig('verif_q', env);
@@ -6170,6 +6431,16 @@ async function handleVerification(
   await cleanupAfterVerified(env, chatId);
 
   await sendVerifySuccessReceipt(env, chatId);
+
+  try {
+    await replayPendingMessages(env, chatId, null);
+  } catch (error) {
+    logEvent('warn', 'pending_replay_failed', {
+      source: 'quiz',
+      userId: String(chatId),
+      error: String(error?.message || error)
+    });
+  }
 
   return true;
 }
@@ -6712,6 +6983,20 @@ async function handleSequenceCallback(
 
         await sendVerifySuccessReceipt(env, senderId);
 
+        try {
+          await replayPendingMessages(
+            env,
+            senderId,
+            callbackQuery.from
+          );
+        } catch (error) {
+          logEvent('warn', 'pending_replay_failed', {
+            source: 'sequence',
+            userId: String(senderId),
+            error: String(error?.message || error)
+          });
+        }
+
         await ans('🎉 验证通过！');
 
         return;
@@ -6881,6 +7166,1057 @@ async function handleSequenceCallback(
 }
 
 /* -------------------------------------------------------------------------- */
+/*                          随机选择题验证（v1.8.0）                            */
+/* -------------------------------------------------------------------------- */
+
+const CHOICE_TTL_MS = 5 * 60 * 1000;
+
+function secureRandomInt(maxExclusive) {
+  if (!maxExclusive || maxExclusive <= 1) return 0;
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return buf[0] % maxExclusive;
+}
+
+function secureShuffle(arr) {
+  const copy = arr.slice();
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = secureRandomInt(i + 1);
+    const tmp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = tmp;
+  }
+  return copy;
+}
+
+function makeChoiceId() {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function getActiveChoiceQuestions(env) {
+  const raw = await getConfig('choice_questions', env, '[]');
+  const custom = parseChoiceQuestions(raw);
+  return custom.length >= 1 ? custom : DEFAULT_CHOICE_QUESTIONS;
+}
+
+async function newChoiceChallenge(env) {
+  const pool = await getActiveChoiceQuestions(env);
+  const picked = pool[secureRandomInt(pool.length)];
+  const opts = secureShuffle([picked.a, ...picked.wrong]);
+  const aIdx = opts.indexOf(picked.a);
+  return {
+    id: makeChoiceId(),
+    q: picked.q,
+    opts,
+    aIdx,
+    e: Date.now() + CHOICE_TTL_MS
+  };
+}
+
+function renderChoiceView(state) {
+  const text =
+    '📋 请回答以下选择题完成验证：\n\n' +
+    `${state.q}\n\n` +
+    '请在 5 分钟内点击正确选项按钮。';
+
+  const keyboard = [];
+  for (let i = 0; i < state.opts.length; i += 2) {
+    const row = state.opts.slice(i, i + 2).map((opt, offset) => ({
+      text: opt,
+      callback_data: `ch:${state.id}:${i + offset}`
+    }));
+    keyboard.push(row);
+  }
+
+  return {
+    text,
+    reply_markup: {
+      inline_keyboard: keyboard
+    }
+  };
+}
+
+function parseChoiceState(raw) {
+  if (!raw) return null;
+  const obj = safeJsonParse(raw, null);
+  if (
+    !obj ||
+    typeof obj.id !== 'string' ||
+    !obj.id ||
+    !Array.isArray(obj.opts) ||
+    obj.opts.length < 3 ||
+    obj.opts.length > 4 ||
+    !Number.isInteger(obj.aIdx) ||
+    obj.aIdx < 0 ||
+    obj.aIdx >= obj.opts.length ||
+    !Number.isFinite(Number(obj.e))
+  ) {
+    return null;
+  }
+  return obj;
+}
+
+async function presentChoiceView(userId, messageId, view, env) {
+  if (messageId) {
+    try {
+      await telegramApi(
+        env.BOT_TOKEN,
+        'editMessageText',
+        {
+          chat_id: userId,
+          message_id: Number(messageId),
+          text: view.text,
+          reply_markup: view.reply_markup
+        }
+      );
+      return true;
+    } catch {
+      /* fall through to sendMessage */
+    }
+  }
+
+  try {
+    const sent = await telegramApi(
+      env.BOT_TOKEN,
+      'sendMessage',
+      {
+        chat_id: userId,
+        text: view.text,
+        reply_markup: view.reply_markup
+      }
+    );
+    await trackSlotMessage(
+      env,
+      userId,
+      'verify_prompt_msg_id',
+      sent?.message_id
+    );
+    return true;
+  } catch (error) {
+    logEvent('error', 'choice_present_failed', {
+      userId: String(userId),
+      error: String(error?.message || error)
+    });
+    return false;
+  }
+}
+
+async function sendChoicePrompt(chatId, env, forceNew = false) {
+  const lock = await readQuizLock(chatId, env);
+
+  if (lock.locked) {
+    if (await promptThrottled(env, chatId)) {
+      return;
+    }
+
+    const quizLockMin = await clampedIntConfig(
+      'quiz_lock_min',
+      env,
+      30,
+      1,
+      1440
+    );
+    const untilMs = Number(lock.state?.until || 0);
+    const remainMin =
+      untilMs > Date.now()
+        ? Math.max(1, Math.ceil((untilMs - Date.now()) / 60000))
+        : quizLockMin;
+
+    const sent = await telegramApi(
+      env.BOT_TOKEN,
+      'sendMessage',
+      {
+        chat_id: chatId,
+        text: await quizLockText(env, remainMin),
+        reply_markup: SYS_TAG_MARKUP
+      }
+    );
+    await trackSlotMessage(
+      env,
+      chatId,
+      'verify_prompt_msg_id',
+      sent?.message_id
+    );
+    await markPromptSent(env, chatId);
+    return;
+  }
+
+  if (!forceNew) {
+    const existing = parseChoiceState(
+      await dbConfigGet(`choice:${chatId}`, env)
+    );
+    if (existing && Number(existing.e) > Date.now()) {
+      return;
+    }
+    if (await promptThrottled(env, chatId)) {
+      return;
+    }
+  }
+
+  const state = await newChoiceChallenge(env);
+  await dbConfigPut(`choice:${chatId}`, JSON.stringify(state), env);
+
+  const view = renderChoiceView(state);
+  const sent = await telegramApi(
+    env.BOT_TOKEN,
+    'sendMessage',
+    {
+      chat_id: chatId,
+      text: view.text,
+      reply_markup: view.reply_markup
+    }
+  );
+  await trackSlotMessage(
+    env,
+    chatId,
+    'verify_prompt_msg_id',
+    sent?.message_id
+  );
+  await markPromptSent(env, chatId);
+}
+
+async function handleChoiceCallback(callbackQuery, env) {
+  const senderId = String(callbackQuery.from.id);
+  const data = String(callbackQuery.data || '');
+  const parts = data.split(':');
+  const token = String(parts[1] || '');
+  const idx = Number(parts[2]);
+  const messageId = callbackQuery.message?.message_id;
+
+  let answered = false;
+  const ans = async (text = '', showAlert = false) => {
+    if (answered) return;
+    answered = true;
+    await answerCallback(callbackQuery.id, env, text, showAlert);
+  };
+
+  try {
+    const user = await dbUserGet(senderId, env);
+
+    if (!user || user.is_blocked) {
+      await ans();
+      return;
+    }
+
+    if (user.user_state === USER_STATE.VERIFIED) {
+      await ans('✅ 已通过验证。', true);
+      return;
+    }
+
+    const lock = await readQuizLock(senderId, env);
+    if (lock.locked) {
+      await ans();
+      return;
+    }
+
+    const choiceKey = `choice:${senderId}`;
+
+    if ((await getEffectiveVerifyMode(env)) !== 'choice') {
+      await dbConfigDelete(choiceKey, env);
+      await ans();
+      return;
+    }
+
+    const promptMsgId = Number(user.verify_prompt_msg_id || 0);
+    if (!promptMsgId || Number(messageId || 0) !== promptMsgId) {
+      await ans();
+      return;
+    }
+
+    const raw = await dbConfigGet(choiceKey, env);
+    const state = parseChoiceState(raw);
+
+    if (!state || Number(state.e) <= Date.now()) {
+      if (state) {
+        await dbConfigDelete(choiceKey, env);
+      }
+      await ans('⌛ 这道题已过期，重新发送 /start 换一道。', true);
+      return;
+    }
+
+    if (
+      !token ||
+      token !== state.id ||
+      !Number.isInteger(idx) ||
+      idx < 0 ||
+      idx >= state.opts.length
+    ) {
+      await ans();
+      return;
+    }
+
+    // 原子抢占本题，防连点/并发重复计分或双发成功回执。
+    const claimed = await dbConfigDeleteIfValue(choiceKey, raw, env);
+    if (!claimed) {
+      await ans();
+      return;
+    }
+
+    if (idx === state.aIdx) {
+      await dbConfigDelete(`quizlock:${senderId}`, env);
+      await dbUserUpdate(
+        senderId,
+        { user_state: USER_STATE.VERIFIED },
+        env
+      );
+      await cleanupAfterVerified(env, senderId);
+      await sendVerifySuccessReceipt(env, senderId);
+
+      try {
+        await replayPendingMessages(
+          env,
+          senderId,
+          callbackQuery.from
+        );
+      } catch (error) {
+        logEvent('warn', 'pending_replay_failed', {
+          source: 'choice',
+          userId: senderId,
+          error: String(error?.message || error)
+        });
+      }
+
+      await ans('🎉 验证通过！');
+      return;
+    }
+
+    const quizMaxAttempts = await clampedIntConfig(
+      'quiz_max_attempts',
+      env,
+      5,
+      1,
+      20
+    );
+    const quizLockMin = await clampedIntConfig(
+      'quiz_lock_min',
+      env,
+      30,
+      1,
+      1440
+    );
+
+    const attempts = await recordQuizWrongAttempt(
+      `quizlock:${senderId}`,
+      lock.raw,
+      lock.state,
+      quizMaxAttempts,
+      quizLockMin,
+      env
+    );
+
+    if (attempts === -1) {
+      await ans();
+      return;
+    }
+
+    if (attempts >= quizMaxAttempts) {
+      const lockText = await quizLockText(env, quizLockMin);
+      let edited = false;
+
+      if (messageId) {
+        try {
+          await telegramApi(
+            env.BOT_TOKEN,
+            'editMessageText',
+            {
+              chat_id: senderId,
+              message_id: Number(messageId),
+              text: lockText,
+              reply_markup: SYS_TAG_MARKUP
+            }
+          );
+          edited = true;
+        } catch {
+          edited = false;
+        }
+      }
+
+      if (!edited) {
+        const sent = await telegramApi(
+          env.BOT_TOKEN,
+          'sendMessage',
+          {
+            chat_id: senderId,
+            text: lockText,
+            reply_markup: SYS_TAG_MARKUP
+          }
+        );
+        await trackSlotMessage(
+          env,
+          senderId,
+          'verify_prompt_msg_id',
+          sent?.message_id
+        );
+      }
+
+      await ans(lockText, true);
+      return;
+    }
+
+    const fresh = await newChoiceChallenge(env);
+    await dbConfigPut(choiceKey, JSON.stringify(fresh), env);
+    await presentChoiceView(
+      senderId,
+      messageId,
+      renderChoiceView(fresh),
+      env
+    );
+
+    const wrongText = await textConfig('quiz_wrong_text', env);
+    await ans(
+      `${wrongText}（还可尝试 ${quizMaxAttempts - attempts} 次）`.slice(0, 190),
+      true
+    );
+  } catch (error) {
+    logEvent('error', 'choice_callback_failed', {
+      userId: senderId,
+      error: String(error?.message || error)
+    });
+    if (!answered) {
+      await ans('⚠️ 处理失败，请重新发送 /start。', true);
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                      验证期消息暂存 & 自动补发（v1.8.0）                      */
+/* -------------------------------------------------------------------------- */
+
+const PENDING_MSG_TTL_MS = 10 * 60 * 1000;
+
+async function enqueuePendingVisitorMessage(env, userId, messageId) {
+  const enabled =
+    (await getConfig('pending_replay_enabled', env, 'true')) === 'true';
+  if (!enabled) return;
+
+  const uid = String(userId);
+  const mid = Number(messageId);
+  if (!uid || !Number.isInteger(mid) || mid <= 0) return;
+
+  const maxMsgs = await clampedIntConfig(
+    'pending_max_msgs',
+    env,
+    5,
+    1,
+    10
+  );
+  const key = `pendingmsg:${uid}`;
+  const now = Date.now();
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const raw = await dbConfigGet(key, env);
+    let ids = [];
+
+    if (raw) {
+      const parsed = safeJsonParse(raw, null);
+      if (
+        parsed &&
+        Array.isArray(parsed.ids) &&
+        now - Number(parsed.ts || 0) <= PENDING_MSG_TTL_MS
+      ) {
+        ids = parsed.ids
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n > 0);
+      }
+    }
+
+    if (ids.includes(mid)) {
+      return;
+    }
+
+    ids.push(mid);
+    if (ids.length > maxMsgs) {
+      ids = ids.slice(ids.length - maxMsgs);
+    }
+
+    const nextRaw = JSON.stringify({ ids, ts: now });
+    const wrote = raw === null
+      ? await dbConfigClaim(key, nextRaw, env)
+      : await dbConfigPutIfValue(key, raw, nextRaw, env);
+
+    if (wrote) {
+      return;
+    }
+  }
+}
+
+async function clearPendingVisitorMessages(env, userId) {
+  await dbConfigDelete(`pendingmsg:${String(userId)}`, env);
+}
+
+async function replayPendingMessages(env, userId, fromUser = null) {
+  const uid = String(userId);
+  const key = `pendingmsg:${uid}`;
+  const raw = await dbConfigGet(key, env);
+  if (!raw) return 0;
+
+  // 先原子删除，防并发重复补发。
+  const claimed = await dbConfigDeleteIfValue(key, raw, env);
+  if (!claimed) return 0;
+
+  const enabled =
+    (await getConfig('pending_replay_enabled', env, 'true')) === 'true';
+  if (!enabled) return 0;
+
+  const rec = safeJsonParse(raw, null);
+  if (
+    !rec ||
+    !Array.isArray(rec.ids) ||
+    rec.ids.length === 0 ||
+    Date.now() - Number(rec.ts || 0) > PENDING_MSG_TTL_MS
+  ) {
+    return 0;
+  }
+
+  const user = await dbUserGet(uid, env);
+  if (
+    !user ||
+    user.user_state !== USER_STATE.VERIFIED ||
+    user.is_blocked ||
+    user.is_closed
+  ) {
+    return 0;
+  }
+
+  const ids = [...new Set(
+    rec.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+  )].sort((a, b) => a - b);
+
+  if (!ids.length) return 0;
+
+  const synthMessage = {
+    chat: { id: Number(uid) || uid },
+    from: fromUser || {
+      id: Number(uid) || uid,
+      first_name: user.user_info?.name || '访客',
+      username: user.user_info?.username_raw || ''
+    },
+    date: Math.floor(Date.now() / 1000)
+  };
+
+  let topicId = await ensureUserTopic(synthMessage, user, env);
+  let freshUser = await dbUserGetOrCreate(uid, env);
+  if (!freshUser.info_card_message_id) {
+    await ensureUserInfoCard(synthMessage, freshUser, topicId, env);
+  }
+
+  let replayed = 0;
+
+  for (const msgId of ids) {
+    try {
+      let copyRes = null;
+      try {
+        copyRes = await telegramApi(
+          env.BOT_TOKEN,
+          'copyMessage',
+          {
+            chat_id: env.ADMIN_GROUP_ID,
+            message_thread_id: Number(topicId),
+            from_chat_id: uid,
+            message_id: msgId
+          }
+        );
+      } catch (err) {
+        if (isTopicClosedError(err)) {
+          const closeBehavior = await getConfig(
+            'topic_close_behavior',
+            env,
+            'reopen'
+          );
+          if (closeBehavior === 'close_chat') {
+            await applyChatCloseState(env, uid, true, {
+              syncTopic: false,
+              notifyVisitor: true,
+              topicId
+            });
+            break;
+          }
+          await telegramApi(
+            env.BOT_TOKEN,
+            'reopenForumTopic',
+            {
+              chat_id: env.ADMIN_GROUP_ID,
+              message_thread_id: Number(topicId)
+            }
+          );
+          copyRes = await telegramApi(
+            env.BOT_TOKEN,
+            'copyMessage',
+            {
+              chat_id: env.ADMIN_GROUP_ID,
+              message_thread_id: Number(topicId),
+              from_chat_id: uid,
+              message_id: msgId
+            }
+          );
+        } else {
+          throw err;
+        }
+      }
+
+      if (copyRes?.message_id) {
+        await fillRelayPair(
+          uid,
+          msgId,
+          copyRes.message_id,
+          'p',
+          env
+        );
+        replayed += 1;
+      }
+    } catch (error) {
+      logEvent('warn', 'pending_msg_copy_failed', {
+        userId: uid,
+        messageId: msgId,
+        error: String(error?.message || error)
+      });
+    }
+  }
+
+  if (replayed > 0) {
+    const tpl = await textConfig('pending_replayed_text', env);
+    const notice = String(tpl).replace(/\{count\}/g, String(replayed));
+    try {
+      await telegramApi(
+        env.BOT_TOKEN,
+        'sendMessage',
+        {
+          chat_id: uid,
+          text: notice,
+          reply_markup: SYS_TAG_MARKUP
+        }
+      );
+    } catch (error) {
+      logEvent('warn', 'pending_replay_notice_failed', {
+        userId: uid,
+        error: String(error?.message || error)
+      });
+    }
+
+    logEvent('info', 'pending_replayed', {
+      userId: uid,
+      count: replayed
+    });
+  }
+
+  return replayed;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                      媒体组相册聚合转发（v1.8.0）                            */
+/* -------------------------------------------------------------------------- */
+
+const MEDIA_GROUP_FLUSH_DELAY_MS = 1800;
+const MEDIA_GROUP_STALE_MS = 5 * 60 * 1000;
+
+async function enqueueMediaGroupMessage(env, ctx, options) {
+  const {
+    dir,
+    scopeId,
+    mediaGroupId,
+    messageId,
+    fromChatId,
+    toChatId,
+    topicId = null,
+    userId,
+    disableNotification = false
+  } = options;
+
+  const key = `mgroup:${dir}:${scopeId}:${mediaGroupId}`;
+  const mid = Number(messageId);
+  if (!Number.isInteger(mid) || mid <= 0) return false;
+
+  let myTs = 0;
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const raw = await dbConfigGet(key, env);
+    let ids = [];
+
+    if (raw) {
+      const parsed = safeJsonParse(raw, null);
+      if (parsed && Array.isArray(parsed.ids)) {
+        ids = parsed.ids
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n > 0);
+      }
+    }
+
+    if (!ids.includes(mid)) {
+      ids.push(mid);
+    }
+
+    // 单调递增时间戳，避免同一毫秒并发覆盖时抢占判定误伤。
+    const prevTs = raw ? Number(safeJsonParse(raw, null)?.ts || 0) : 0;
+    myTs = Math.max(Date.now(), prevTs + 1);
+
+    const payload = {
+      ids,
+      ts: myTs,
+      fromChatId: String(fromChatId),
+      toChatId: String(toChatId),
+      topicId: topicId ? String(topicId) : null,
+      userId: String(userId),
+      disableNotification: Boolean(disableNotification)
+    };
+
+    const nextRaw = JSON.stringify(payload);
+    const wrote = raw === null
+      ? await dbConfigClaim(key, nextRaw, env)
+      : await dbConfigPutIfValue(key, raw, nextRaw, env);
+
+    if (wrote) {
+      break;
+    }
+
+    if (attempt === 4) {
+      return false;
+    }
+  }
+
+  const flushTask = flushMediaGroupAfterDelay(env, key, myTs).catch((error) => {
+    logEvent('error', 'media_group_flush_error', {
+      dir,
+      error: String(error?.message || error)
+    });
+  });
+
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(flushTask);
+  } else {
+    await flushTask;
+  }
+
+  return true;
+}
+
+async function flushMediaGroupAfterDelay(env, key, expectedTs) {
+  await sleep(MEDIA_GROUP_FLUSH_DELAY_MS);
+
+  const raw = await dbConfigGet(key, env);
+  if (!raw) return;
+
+  const rec = safeJsonParse(raw, null);
+  if (!rec || Number(rec.ts) !== Number(expectedTs)) {
+    return;
+  }
+
+  // 原子抢占 flush 权。
+  const claimed = await dbConfigDeleteIfValue(key, raw, env);
+  if (!claimed) return;
+
+  const dir = key.startsWith('mgroup:t2v:') ? 't2v' : 'v2t';
+  const uid = String(rec.userId || '');
+  const fromChatId = String(rec.fromChatId || '');
+  const toChatId = String(rec.toChatId || '');
+  const topicId = rec.topicId ? String(rec.topicId) : null;
+  const ids = [...new Set(
+    (Array.isArray(rec.ids) ? rec.ids : [])
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n > 0)
+  )].sort((a, b) => a - b);
+
+  if (!ids.length || !fromChatId || !toChatId) return;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const pairBatch = async (copiedIds) => {
+    for (let i = 0; i < ids.length; i += 1) {
+      const srcId = ids[i];
+      const dstId = Number(copiedIds[i]?.message_id || copiedIds[i] || 0);
+      if (!dstId) continue;
+
+      if (dir === 'v2t') {
+        await fillRelayPair(uid, srcId, dstId, 'p', env);
+      } else {
+        await fillRelayPair(uid, dstId, srcId, 't', env);
+        await dbMessageDataPut(
+          uid,
+          getMessageStorageKey('admin', srcId),
+          { text: '', date: nowSec },
+          env
+        );
+      }
+    }
+  };
+
+  const buildParams = () => ({
+    chat_id: toChatId,
+    from_chat_id: fromChatId,
+    message_ids: ids,
+    ...(dir === 'v2t' && topicId
+      ? { message_thread_id: Number(topicId) }
+      : {}),
+    ...(dir === 'v2t' && rec.disableNotification
+      ? { disable_notification: true }
+      : {})
+  });
+
+  try {
+    let copied = null;
+    try {
+      copied = await telegramApi(
+        env.BOT_TOKEN,
+        'copyMessages',
+        buildParams()
+      );
+    } catch (error) {
+      if (dir === 'v2t' && isTopicClosedError(error) && topicId) {
+        const closeBehavior = await getConfig(
+          'topic_close_behavior',
+          env,
+          'reopen'
+        );
+        if (closeBehavior === 'close_chat') {
+          await applyChatCloseState(env, uid, true, {
+            syncTopic: false,
+            notifyVisitor: true,
+            topicId
+          });
+          return;
+        }
+        await telegramApi(
+          env.BOT_TOKEN,
+          'reopenForumTopic',
+          {
+            chat_id: env.ADMIN_GROUP_ID,
+            message_thread_id: Number(topicId)
+          }
+        );
+        copied = await telegramApi(
+          env.BOT_TOKEN,
+          'copyMessages',
+          buildParams()
+        );
+      } else {
+        throw error;
+      }
+    }
+
+    if (Array.isArray(copied) && copied.length === ids.length) {
+      await pairBatch(copied);
+      logEvent('info', 'media_group_copied', {
+        dir,
+        userId: uid,
+        count: ids.length
+      });
+      return;
+    }
+
+    logEvent('warn', 'media_group_unexpected_result', {
+      dir,
+      userId: uid,
+      expected: ids.length,
+      got: Array.isArray(copied) ? copied.length : -1
+    });
+  } catch (error) {
+    if (dir === 't2v' && isBotBlockedError(error)) {
+      await noteBotBlocked(uid, env);
+      return;
+    }
+
+    logEvent('warn', 'media_group_copy_fallback', {
+      dir,
+      userId: uid,
+      count: ids.length,
+      error: String(error?.message || error)
+    });
+  }
+
+  // 降级逐条 copyMessage，确保不丢图并补全 rxmap 配对。
+  for (const srcId of ids) {
+    try {
+      const singleRes = await telegramApi(
+        env.BOT_TOKEN,
+        'copyMessage',
+        {
+          chat_id: toChatId,
+          from_chat_id: fromChatId,
+          message_id: srcId,
+          ...(dir === 'v2t' && topicId
+            ? { message_thread_id: Number(topicId) }
+            : {}),
+          ...(dir === 'v2t' && rec.disableNotification
+            ? { disable_notification: true }
+            : {})
+        }
+      );
+
+      if (singleRes?.message_id) {
+        if (dir === 'v2t') {
+          await fillRelayPair(uid, srcId, singleRes.message_id, 'p', env);
+        } else {
+          await fillRelayPair(uid, singleRes.message_id, srcId, 't', env);
+          await dbMessageDataPut(
+            uid,
+            getMessageStorageKey('admin', srcId),
+            { text: '', date: nowSec },
+            env
+          );
+        }
+      }
+    } catch (singleErr) {
+      if (dir === 't2v' && isBotBlockedError(singleErr)) {
+        await noteBotBlocked(uid, env);
+        return;
+      }
+      logEvent('warn', 'media_group_fallback_item_failed', {
+        dir,
+        userId: uid,
+        messageId: srcId,
+        error: String(singleErr?.message || singleErr)
+      });
+    }
+  }
+}
+
+async function sweepStaleMediaGroups(env) {
+  let rows = [];
+  try {
+    const result = await env.TG_BOT_DB.prepare(
+      'SELECT key, value FROM config WHERE key LIKE ?'
+    )
+      .bind('mgroup:%')
+      .all();
+    rows = result?.results || [];
+  } catch (error) {
+    logEvent('warn', 'media_group_sweep_read_failed', {
+      error: String(error?.message || error)
+    });
+    return;
+  }
+
+  const now = Date.now();
+  let removed = 0;
+
+  for (const row of rows) {
+    if (removed >= 50) break;
+    const rec = safeJsonParse(row.value, null);
+    const ts = Number(rec?.ts || 0);
+    if (!ts || now - ts > MEDIA_GROUP_STALE_MS) {
+      await dbConfigDeleteIfValue(String(row.key), String(row.value), env);
+      removed += 1;
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                       工单软关闭 / 重开（v1.8.0）                            */
+/* -------------------------------------------------------------------------- */
+
+const CLOSED_HINT_THROTTLE_MS = 3 * 60 * 1000;
+
+async function clearClosedReopenNotice(env, userId) {
+  const uid = String(userId);
+  const key = `closenotice:${uid}`;
+  const msgId = Number((await dbConfigGet(key, env)) || 0);
+  if (!msgId) return;
+  await quietDeleteMessage(env, uid, msgId);
+  await dbConfigDelete(key, env);
+}
+
+async function applyChatCloseState(
+  env,
+  userId,
+  shouldClose,
+  { syncTopic = true, notifyVisitor = true, topicId = null } = {}
+) {
+  const uid = String(userId);
+  const user = await dbUserGetOrCreate(uid, env);
+  const resolvedTopicId = topicId || user.topic_id || null;
+
+  await dbUserUpdate(
+    uid,
+    { is_closed: shouldClose ? 1 : 0 },
+    env,
+    { touchActivity: false }
+  );
+
+  if (syncTopic && resolvedTopicId) {
+    try {
+      await telegramApi(
+        env.BOT_TOKEN,
+        shouldClose ? 'closeForumTopic' : 'reopenForumTopic',
+        {
+          chat_id: env.ADMIN_GROUP_ID,
+          message_thread_id: Number(resolvedTopicId)
+        }
+      );
+    } catch (error) {
+      const msg = String(error?.message || error).toLowerCase();
+      if (
+        !msg.includes('topic_not_modified') &&
+        !msg.includes('not modified')
+      ) {
+        logEvent('warn', 'topic_close_sync_failed', {
+          userId: uid,
+          shouldClose: Boolean(shouldClose),
+          error: String(error?.message || error)
+        });
+      }
+    }
+  }
+
+  if (shouldClose) {
+    await dbConfigDelete(`closedhint:${uid}`, env);
+    await clearClosedReopenNotice(env, uid);
+
+    if (notifyVisitor && !user.is_blocked) {
+      try {
+        await telegramApi(
+          env.BOT_TOKEN,
+          'sendMessage',
+          {
+            chat_id: uid,
+            text: await textConfig('chat_closed_text', env),
+            reply_markup: SYS_TAG_MARKUP
+          }
+        );
+      } catch (error) {
+        logEvent('warn', 'chat_closed_notify_failed', {
+          userId: uid,
+          error: String(error?.message || error)
+        });
+      }
+    }
+  } else {
+    await dbConfigDelete(`closedhint:${uid}`, env);
+    await clearClosedReopenNotice(env, uid);
+
+    if (notifyVisitor && !user.is_blocked) {
+      try {
+        const sent = await telegramApi(
+          env.BOT_TOKEN,
+          'sendMessage',
+          {
+            chat_id: uid,
+            text: await textConfig('chat_reopened_text', env),
+            reply_markup: SYS_TAG_MARKUP
+          }
+        );
+        if (sent?.message_id) {
+          await dbConfigPut(
+            `closenotice:${uid}`,
+            String(sent.message_id),
+            env
+          );
+        }
+      } catch (error) {
+        logEvent('warn', 'chat_reopened_notify_failed', {
+          userId: uid,
+          error: String(error?.message || error)
+        });
+      }
+    }
+  }
+
+  logEvent('info', shouldClose ? 'chat_closed' : 'chat_reopened', {
+    userId: uid,
+    syncTopic: Boolean(syncTopic)
+  });
+}
+
+/* -------------------------------------------------------------------------- */
 /*                    Turnstile 小程序验证（改版新增）                          */
 /* -------------------------------------------------------------------------- */
 
@@ -7039,6 +8375,10 @@ async function getEffectiveVerifyMode(env) {
   // 顺序点击不依赖 Turnstile 密钥，独立成档。
   if (mode === 'sequence') {
     return 'sequence';
+  }
+
+  if (mode === 'choice') {
+    return 'choice';
   }
 
   if (mode === 'quiz') {
@@ -7590,6 +8930,8 @@ async function cleanupAfterVerified(env, userId) {
   await dbConfigDelete(`quizlock:${userId}`, env);
 
   await dbConfigDelete(`seq:${userId}`, env);
+
+  await dbConfigDelete(`choice:${userId}`, env);
 }
 
 // 过期通行证清扫：访客下次互动时顺手删掉过期通行证消息并清记录。
@@ -9044,6 +10386,16 @@ async function handlePassConfirm(request, env) {
 
   if (!wasVerified) {
     await sendVerifySuccessReceipt(env, u);
+
+    try {
+      await replayPendingMessages(env, u, null);
+    } catch (error) {
+      logEvent('warn', 'pending_replay_failed', {
+        source: 'pass',
+        userId: String(u),
+        error: String(error?.message || error)
+      });
+    }
   }
 
   await dbConfigDelete(`passconfirmtry:${u}`, env);
@@ -9347,6 +10699,16 @@ async function handleVerifyConfirm(
     await cleanupAfterVerified(env, u);
 
     await sendVerifySuccessReceipt(env, u);
+
+    try {
+      await replayPendingMessages(env, u, null);
+    } catch (error) {
+      logEvent('warn', 'pending_replay_failed', {
+        source: 'turnstile',
+        userId: String(u),
+        error: String(error?.message || error)
+      });
+    }
   }
 
   await dbConfigDelete(`confirmtry:${u}`, env);
@@ -9382,6 +10744,8 @@ async function applyBlockState(userId, blocked, env) {
       env,
       { touchActivity: false }
     );
+
+    await clearPendingVisitorMessages(env, uid);
 
     const staleUnbanNotice =
       await dbConfigGet(`unbannotice:${uid}`, env);
@@ -9962,6 +11326,15 @@ async function handlePrivateMessage(
     return;
   }
 
+  if (!isAdmin && commandText.startsWith('/')) {
+    const ignoreSlash =
+      (await getConfig('ignore_visitor_slash_cmd', env, 'false')) === 'true';
+
+    if (ignoreSlash) {
+      return;
+    }
+  }
+
   if (commandText === '/testverify') {
     if (isAdmin) {
       await sendTestVerifyPrompt(
@@ -10220,11 +11593,36 @@ async function handlePrivateMessage(
       USER_STATE.VERIFIED;
 
     await cleanupAfterVerified(env, userId);
+
+    try {
+      await replayPendingMessages(env, userId, message.from);
+    } catch (error) {
+      logEvent('warn', 'pending_replay_failed', {
+        source: 'trusted_gate',
+        userId: String(userId),
+        error: String(error?.message || error)
+      });
+    }
   }
 
   if (
     user.user_state === USER_STATE.NEW
   ) {
+    if (!isAdmin && commandText !== '/start') {
+      const newMode = await getEffectiveVerifyMode(env);
+      if (
+        newMode === 'turnstile' ||
+        newMode === 'sequence' ||
+        newMode === 'choice'
+      ) {
+        await enqueuePendingVisitorMessage(
+          env,
+          userId,
+          message.message_id
+        );
+      }
+    }
+
     await handleStart(chatId, env, origin);
     return;
   }
@@ -10237,6 +11635,14 @@ async function handlePrivateMessage(
       await getEffectiveVerifyMode(env);
 
     if (mode === 'turnstile') {
+      if (!isAdmin) {
+        await enqueuePendingVisitorMessage(
+          env,
+          userId,
+          message.message_id
+        );
+      }
+
       await sendTurnstilePrompt(
         chatId,
         env,
@@ -10258,10 +11664,35 @@ async function handlePrivateMessage(
     }
 
     if (mode === 'sequence') {
+      if (!isAdmin) {
+        await enqueuePendingVisitorMessage(
+          env,
+          userId,
+          message.message_id
+        );
+      }
+
       // 顺序点击模式下文字不是答案：不进问答判题，
       // 走文字兜底口径唤起题目（sendSequencePrompt 内有
       // 活题保护、节流与锁定处理），与 Turnstile 分支同构。
       await sendSequencePrompt(
+        chatId,
+        env
+      );
+
+      return;
+    }
+
+    if (mode === 'choice') {
+      if (!isAdmin) {
+        await enqueuePendingVisitorMessage(
+          env,
+          userId,
+          message.message_id
+        );
+      }
+
+      await sendChoicePrompt(
         chatId,
         env
       );
@@ -10344,6 +11775,48 @@ async function handlePrivateMessage(
     }
 
     return;
+  }
+
+  if (user.is_closed) {
+    const lastClosedHint = Number(
+      (await dbConfigGet(`closedhint:${userId}`, env)) || 0
+    );
+
+    if (Date.now() - lastClosedHint >= CLOSED_HINT_THROTTLE_MS) {
+      await dbConfigPut(
+        `closedhint:${userId}`,
+        String(Date.now()),
+        env
+      );
+
+      try {
+        await telegramApi(
+          env.BOT_TOKEN,
+          'sendMessage',
+          {
+            chat_id: chatId,
+            text: await textConfig('chat_closed_text', env),
+            reply_markup: SYS_TAG_MARKUP
+          }
+        );
+      } catch (error) {
+        logEvent('warn', 'chat_closed_hint_failed', {
+          userId,
+          error: String(error?.message || error)
+        });
+      }
+    }
+
+    return;
+  }
+
+  try {
+    await clearClosedReopenNotice(env, userId);
+  } catch (error) {
+    logEvent('warn', 'clear_reopen_notice_failed', {
+      userId,
+      error: String(error?.message || error)
+    });
   }
 
   // 成功回执的使命在「已验证访客开始正常发消息」时就
@@ -10487,6 +11960,43 @@ async function handlePrivateMessage(
   }
 
   try {
+    if (message.media_group_id) {
+      const mergeEnabled =
+        (await getConfig(
+          'media_group_merge_enabled',
+          env,
+          'true'
+        )) === 'true';
+
+      if (mergeEnabled) {
+        let freshUser = await dbUserGetOrCreate(userId, env);
+        const topicId = await ensureUserTopic(message, freshUser, env);
+        freshUser = await dbUserGetOrCreate(userId, env);
+
+        if (!freshUser.info_card_message_id) {
+          await ensureUserInfoCard(message, freshUser, topicId, env);
+        } else {
+          await maybeAutoRefreshUserCard(message, env);
+        }
+
+        const queued = await enqueueMediaGroupMessage(env, ctx, {
+          dir: 'v2t',
+          scopeId: userId,
+          mediaGroupId: String(message.media_group_id),
+          messageId: message.message_id,
+          fromChatId: String(message.chat.id),
+          toChatId: String(env.ADMIN_GROUP_ID),
+          topicId,
+          userId,
+          disableNotification: Boolean(freshUser.is_blocked)
+        });
+
+        if (queued) {
+          return;
+        }
+      }
+    }
+
     await relayUserMessageToTopic(
       message,
       user,
@@ -10609,16 +12119,20 @@ async function sendTopicNotice(
   text,
   env
 ) {
+  const params = {
+    chat_id: env.ADMIN_GROUP_ID,
+    text,
+    reply_markup: SYS_TAG_MARKUP
+  };
+
+  if (message?.message_thread_id) {
+    params.message_thread_id = Number(message.message_thread_id);
+  }
+
   return telegramApi(
     env.BOT_TOKEN,
     'sendMessage',
-    {
-      chat_id: env.ADMIN_GROUP_ID,
-      message_thread_id:
-        Number(message.message_thread_id),
-      text,
-      reply_markup: SYS_TAG_MARKUP
-    }
+    params
   );
 }
 
@@ -10714,6 +12228,11 @@ async function handleAdminCommand(
   const allowedCommands = new Set([
   'ban',
   'unban',
+  'close',
+  'open',
+  'trust',
+  'untrust',
+  'cleanup',
   'delete',
   'clear',
   'terminate',
@@ -10826,6 +12345,78 @@ async function handleAdminCommand(
     return true;
   }
 
+  if (parsed.command === 'cleanup') {
+    if (!isPrimaryAdmin(senderId, env)) {
+      await sendTopicNotice(
+        message,
+        '⛔ 失效话题巡检仅主管理员可操作。',
+        env
+      );
+
+      return true;
+    }
+
+    let totalScanned = 0;
+    let totalCleaned = 0;
+    let totalErrors = 0;
+    let cursor = '';
+    let hasMore = false;
+    let stoppedByRateLimit = false;
+    const cleanedPreview = [];
+
+    for (let round = 0; round < 2; round += 1) {
+      const res = await runTopicCleanupBatch(env, cursor, 15);
+      totalScanned += res.scanned;
+      totalCleaned += res.cleanedCount;
+      totalErrors += res.errorCount;
+      cursor = res.nextCursor;
+      hasMore = res.hasMore;
+      stoppedByRateLimit = res.stoppedByRateLimit;
+
+      for (const item of res.cleaned) {
+        if (cleanedPreview.length < 10) {
+          cleanedPreview.push(`• ${item.name || item.id} (${item.id})`);
+        }
+      }
+
+      if (!hasMore || stoppedByRateLimit) {
+        break;
+      }
+    }
+
+    await writeAdminAudit(
+      env,
+      senderId,
+      'cleanup_topics',
+      'topics',
+      'ok',
+      `cmd,scanned=${totalScanned},cleaned=${totalCleaned},err=${totalErrors}`
+    );
+
+    const lines = [
+      '🧹 失效话题巡检报告',
+      `· 本次扫描：${totalScanned} 个`,
+      `· 清理失效映射：${totalCleaned} 个`,
+      ...(totalErrors ? [`· 探测异常（已跳过未删）：${totalErrors} 个`] : []),
+      ...(cleanedPreview.length ? ['', ...cleanedPreview] : []),
+      ...(stoppedByRateLimit ? ['', '⚠️ 触发 Telegram 限流，已提前停止。'] : []),
+      ...(hasMore ? ['', 'ℹ️ 还有剩余访客待巡检，请前往 Mini App「管理台 → 安全与审计 → 失效话题巡检」继续下一批。'] : ['', '✅ 当前已全部巡检完成。'])
+    ];
+
+    const replyParams = {
+      chat_id: env.ADMIN_GROUP_ID,
+      text: lines.join('\n'),
+      reply_markup: SYS_TAG_MARKUP
+    };
+    if (message.message_thread_id) {
+      replyParams.message_thread_id = Number(message.message_thread_id);
+    }
+
+    await telegramApi(env.BOT_TOKEN, 'sendMessage', replyParams);
+
+    return true;
+  }
+
   const topicId = String(
     message.message_thread_id || ''
   );
@@ -10855,6 +12446,10 @@ async function handleAdminCommand(
       'notedelete',
       'ban',
       'unban',
+      'close',
+      'open',
+      'trust',
+      'untrust',
       'card',
       'terminate'
     ].includes(parsed.command)
@@ -10915,8 +12510,10 @@ async function handleAdminCommand(
 
     await voidUserPass(env, userId);
 
-    // 在途顺序点击题目一并作废（与作废通行证同口径）。
+    // 在途顺序点击题目与选择题、暂存消息一并作废。
     await dbConfigDelete(`seq:${userId}`, env);
+    await dbConfigDelete(`choice:${userId}`, env);
+    await clearPendingVisitorMessages(env, userId);
 
     await sendEphemeralTopicNotice(
       message,
@@ -11066,6 +12663,182 @@ async function handleAdminCommand(
     await sendEphemeralTopicNotice(
       message,
       `🚫 已拉黑访客 ${userId}。`,
+      env,
+      ctx
+    );
+
+    return true;
+  }
+
+  if (parsed.command === 'close' || parsed.command === 'open') {
+    const userId = await resolveTopicUserId(
+      message,
+      env,
+      parsed.argument
+    );
+
+    if (!userId) {
+      await sendTopicNotice(
+        message,
+        `❌ 找不到该话题对应的访客 ID。\n也可以使用：/${parsed.command} 访客ID。`,
+        env
+      );
+
+      return true;
+    }
+
+    const shouldClose = parsed.command === 'close';
+    const targetUser = await dbUserGetOrCreate(userId, env);
+
+    if (shouldClose && targetUser.is_blocked) {
+      await sendTopicNotice(
+        message,
+        '⚠️ 该访客已被拉黑，请先除黑再执行结单。',
+        env
+      );
+
+      return true;
+    }
+
+    await applyChatCloseState(
+      env,
+      userId,
+      shouldClose,
+      {
+        syncTopic: true,
+        notifyVisitor: true,
+        topicId: targetUser.topic_id || topicId
+      }
+    );
+
+    await sendEphemeralTopicNotice(
+      message,
+      shouldClose
+        ? `🔒 已关闭访客 ${userId} 的对话（结单）。`
+        : `🔓 已重新开启访客 ${userId} 的对话。`,
+      env,
+      ctx
+    );
+
+    return true;
+  }
+
+  if (parsed.command === 'trust' || parsed.command === 'untrust') {
+    if (!isPrimaryAdmin(senderId, env)) {
+      await sendTopicNotice(
+        message,
+        '⛔ 信任设置仅主管理员可操作。',
+        env
+      );
+
+      return true;
+    }
+
+    const userId = await resolveTopicUserId(
+      message,
+      env,
+      parsed.argument
+    );
+
+    if (!userId) {
+      await sendTopicNotice(
+        message,
+        `❌ 找不到该话题对应的访客 ID。\n也可以使用：/${parsed.command} 访客ID。`,
+        env
+      );
+
+      return true;
+    }
+
+    const target = await dbUserGetOrCreate(userId, env);
+
+    if (parsed.command === 'untrust') {
+      await dbUserUpdate(
+        userId,
+        { is_trusted: 0, relay_exempt: 0 },
+        env,
+        { touchActivity: false }
+      );
+
+      await refreshCardAfterNoteChange(userId, env);
+
+      await writeAdminAudit(
+        env,
+        senderId,
+        'trust',
+        userId,
+        'ok',
+        'untrust'
+      );
+
+      await sendEphemeralTopicNotice(
+        message,
+        `↩️ 已取消访客 ${userId} 的信任标记。`,
+        env,
+        ctx
+      );
+
+      return true;
+    }
+
+    if (target.is_blocked) {
+      await sendTopicNotice(
+        message,
+        '⚠️ 对方已被拉黑，请先除黑再设为信任。',
+        env
+      );
+
+      return true;
+    }
+
+    if (target.user_state === USER_STATE.VERIFIED) {
+      await dbUserUpdate(
+        userId,
+        { is_trusted: 1, relay_exempt: 1 },
+        env,
+        { touchActivity: false }
+      );
+    } else {
+      await dbUserUpdate(
+        userId,
+        {
+          is_trusted: 1,
+          relay_exempt: 1,
+          user_state: USER_STATE.VERIFIED
+        },
+        env,
+        { touchActivity: false }
+      );
+
+      await cleanupAfterVerified(env, userId);
+
+      await sendVerifySuccessReceipt(env, userId);
+
+      try {
+        await replayPendingMessages(env, userId, null);
+      } catch (error) {
+        logEvent('warn', 'pending_replay_failed', {
+          source: 'cmd_trust',
+          userId: String(userId),
+          error: String(error?.message || error)
+        });
+      }
+    }
+
+    await refreshCardAfterNoteChange(userId, env);
+
+    await writeAdminAudit(
+      env,
+      senderId,
+      'trust',
+      userId,
+      'ok',
+      'trust'
+    );
+
+    await sendEphemeralTopicNotice(
+      message,
+      `🤝 已将访客 ${userId} 设为信任访客。`,
       env,
       ctx
     );
@@ -11484,6 +13257,47 @@ async function handleAdminReply(
   ctx = null
 ) {
   if (
+    String(message?.chat?.id) !==
+    String(env.ADMIN_GROUP_ID)
+  ) {
+    return;
+  }
+
+  if (message.from?.is_bot || !message.from) {
+    return;
+  }
+
+  // 允许主管理员在管理群 General 话题（无 is_topic_message）执行 /cleanup。
+  if (
+    (!message.is_topic_message || !message.message_thread_id) &&
+    message.text &&
+    message.text.trim().startsWith('/')
+  ) {
+    const generalParsed = parseAdminCommand(message.text);
+    if (generalParsed?.command === 'cleanup') {
+      if (generalParsed.suffix) {
+        const botUsername = await getBotUsername(env);
+        if (
+          botUsername &&
+          generalParsed.suffix.toLowerCase() !== botUsername.toLowerCase()
+        ) {
+          return;
+        }
+      }
+
+      const handled = await handleAdminCommand(message, env, ctx);
+      if (handled && handled !== 'keep') {
+        await quietDeleteMessage(
+          env,
+          env.ADMIN_GROUP_ID,
+          message.message_id
+        );
+      }
+    }
+    return;
+  }
+
+  if (
     !message?.is_topic_message ||
     !message?.message_thread_id
   ) {
@@ -11491,30 +13305,42 @@ async function handleAdminReply(
   }
 
   if (
-    String(message.chat.id) !==
-    String(env.ADMIN_GROUP_ID)
+    message.forum_topic_closed ||
+    message.forum_topic_reopened
   ) {
+    const closeBehavior = await getConfig(
+      'topic_close_behavior',
+      env,
+      'reopen'
+    );
+
+    if (closeBehavior === 'close_chat') {
+      const eventTopicId = String(message.message_thread_id);
+      const eventUserId = await dbTopicUserGet(eventTopicId, env);
+
+      if (eventUserId) {
+        await applyChatCloseState(
+          env,
+          eventUserId,
+          Boolean(message.forum_topic_closed),
+          {
+            syncTopic: false,
+            notifyVisitor: true,
+            topicId: eventTopicId
+          }
+        );
+      }
+    }
+
     return;
   }
 
-  if (message.from?.is_bot) {
-    return;
-  }
-
-  // 以频道身份发帖等场景下消息可能没有 from：
-  // 无从核验发送者身份，直接忽略（避免后面解引用抛错）。
-  if (!message.from) {
-    return;
-  }
-
-  // 话题服务消息（关闭/重开/改名/置顶通知等）不是管理员的
+  // 话题服务消息（改名/置顶通知等）不是管理员的
   // 回复内容，且 Telegram 不允许复制，直接忽略，
   // 避免误报「转发失败」。
   if (
     message.forum_topic_created ||
     message.forum_topic_edited ||
-    message.forum_topic_closed ||
-    message.forum_topic_reopened ||
     message.general_forum_topic_hidden ||
     message.general_forum_topic_unhidden ||
     message.pinned_message
@@ -11630,6 +13456,32 @@ const topicId =
   }
 
   try {
+    if (message.media_group_id) {
+      const mergeEnabled =
+        (await getConfig(
+          'media_group_merge_enabled',
+          env,
+          'true'
+        )) === 'true';
+
+      if (mergeEnabled) {
+        const queued = await enqueueMediaGroupMessage(env, ctx, {
+          dir: 't2v',
+          scopeId: userId,
+          mediaGroupId: String(message.media_group_id),
+          messageId: message.message_id,
+          fromChatId: String(message.chat.id),
+          toChatId: String(userId),
+          topicId,
+          userId
+        });
+
+        if (queued) {
+          return;
+        }
+      }
+    }
+
     await relayAdminMessageToUser(
       message,
       userId,
@@ -12285,6 +14137,16 @@ async function handleUserCardCallback(
         await cleanupAfterVerified(env, targetUserId);
 
         await sendVerifySuccessReceipt(env, targetUserId);
+
+        try {
+          await replayPendingMessages(env, targetUserId, null);
+        } catch (error) {
+          logEvent('warn', 'pending_replay_failed', {
+            source: 'card_trust',
+            userId: String(targetUserId),
+            error: String(error?.message || error)
+          });
+        }
       }
     }
 
@@ -12476,6 +14338,15 @@ async function handleCallbackQuery(
     return;
   }
 
+  if (data.startsWith('ch:')) {
+    await handleChoiceCallback(
+      callbackQuery,
+      env
+    );
+
+    return;
+  }
+
   // 已编辑标记按钮纯作视觉标记：话题侧点击者是管理
   // 员、私聊侧是访客本人，后者过不了下面的管理员校验
   // ——与 seq: 同理须在此前分发；点击只空应答，不做任
@@ -12654,6 +14525,8 @@ async function noteBotBlocked(
     await voidUserPass(env, userId);
 
     await dbConfigDelete(`seq:${userId}`, env);
+    await dbConfigDelete(`choice:${userId}`, env);
+    await clearPendingVisitorMessages(env, userId);
   }
 
   if (user.is_blocked || !user.topic_id) {
@@ -14266,6 +16139,26 @@ async function purgeManagedUser(
   );
 
   await dbConfigDelete(
+    `choice:${userId}`,
+    env
+  );
+
+  await clearPendingVisitorMessages(
+    env,
+    userId
+  );
+
+  await dbConfigDelete(
+    `closedhint:${userId}`,
+    env
+  );
+
+  await dbConfigDelete(
+    `closenotice:${userId}`,
+    env
+  );
+
+  await dbConfigDelete(
     `bannotice:${userId}`,
     env
   );
@@ -14282,7 +16175,7 @@ async function purgeManagedUser(
 /*                         自动检查更新（改版新增）                             */
 /* -------------------------------------------------------------------------- */
 
-const BOT_VERSION = 'v1.7.6';
+const BOT_VERSION = 'v1.8.0';
 const UPDATE_REPO = 'realadmin/TGbot-D1';
 const UPDATE_CACHE_KEY = 'sys:latest-release';
 const UPDATE_NOTIFIED_KEY = 'sys:update-notified';
@@ -17039,6 +18932,7 @@ const LIST_SENSITIVE_ACTIONS = new Set([
   'pass',
   'trust',
   'block',
+  'close',
   'reset',
   'note'
 ]);
@@ -17059,6 +18953,14 @@ function nonceSemanticParams(action, params) {
 
   if (action === 'block') {
     return { block: p.block === true };
+  }
+
+  if (action === 'close') {
+    return { close: p.close === true };
+  }
+
+  if (action === 'cleanup_topics') {
+    return { cursor: String(p.cursor || '') };
   }
 
   if (action === 'config_set') {
@@ -17096,6 +18998,20 @@ function nonceSemanticParams(action, params) {
 
       if (p.response !== undefined) {
         semantic.response = String(p.response).trim();
+      }
+
+      if (p.q !== undefined) {
+        semantic.q = String(p.q).trim();
+      }
+
+      if (p.a !== undefined) {
+        semantic.a = String(p.a).trim();
+      }
+
+      if (p.wrong !== undefined) {
+        semantic.wrong = Array.isArray(p.wrong)
+          ? p.wrong.map((w) => String(w ?? '').trim())
+          : [];
       }
     }
 
@@ -17868,7 +19784,9 @@ async function handleUserListApi(request, env) {
   // pending 都要求未封禁——与旧口径一致，封禁者的展示状态
   // 恒为 blocked，不会同时落进这两档。
   const stateParam = String(
-    url.searchParams.get('state') || 'all'
+    url.searchParams.get('state') ||
+    url.searchParams.get('filter') ||
+    'all'
   );
 
   let stateSql = '';
@@ -17882,6 +19800,8 @@ async function handleUserListApi(request, env) {
     stateBinds.push(USER_STATE.PENDING);
   } else if (stateParam === 'blocked') {
     stateSql = 'is_blocked = 1';
+  } else if (stateParam === 'closed') {
+    stateSql = 'is_closed = 1 AND is_blocked = 0';
   } else if (stateParam === 'botblocked') {
     // 被屏蔽（访客拉黑了机器人）：与前三档不同维——
     // 它是横切标记，不落在 users 表列上，记账在
@@ -18097,7 +20017,7 @@ async function handleUserListApi(request, env) {
 
   // 多取一行判「还有下一页」，不靠总数推算。
   const result = await env.TG_BOT_DB.prepare(
-    'SELECT user_id, user_state, is_blocked, ' +
+    'SELECT user_id, user_state, is_blocked, is_closed, ' +
       'is_trusted, relay_exempt, topic_id, ' +
       'created_at, updated_at, ' +
       'user_info_json, admin_note FROM users ' +
@@ -18207,7 +20127,8 @@ async function handleUserListApi(request, env) {
         passExpById.get(String(user.user_id)) || 0,
       botblocked: botBlockedIds.has(String(user.user_id)),
       trusted: Boolean(user.is_trusted),
-      exempt: Boolean(user.relay_exempt)
+      exempt: Boolean(user.relay_exempt),
+      closed: Number(user.is_closed || 0) === 1
     };
   });
 
@@ -18468,6 +20389,7 @@ async function handleStatsApi(request, env) {
       'SUM(CASE WHEN user_state = ? AND is_blocked = 0 THEN 1 ELSE 0 END) AS pending, ' +
       'SUM(CASE WHEN user_state = ? THEN 1 ELSE 0 END) AS fresh, ' +
       'SUM(CASE WHEN is_blocked = 1 THEN 1 ELSE 0 END) AS blocked, ' +
+      'SUM(CASE WHEN is_closed = 1 AND is_blocked = 0 THEN 1 ELSE 0 END) AS closed, ' +
       'SUM(CASE WHEN ' +
       TRUSTED_SQL +
       ' THEN 1 ELSE 0 END) AS trusted, ' +
@@ -18510,6 +20432,7 @@ async function handleStatsApi(request, env) {
   const pending = Number(agg.pending || 0);
   const fresh = Number(agg.fresh || 0);
   const blocked = Number(agg.blocked || 0);
+  const closed = Number(agg.closed || 0);
   const trusted = Number(agg.trusted || 0);
   const withTopic = Number(agg.withTopic || 0);
   const new1 = Number(agg.new1 || 0);
@@ -18587,6 +20510,7 @@ async function handleStatsApi(request, env) {
       pending,
       fresh,
       blocked,
+      closed,
       botBlocked,
       trusted,
       withTopic,
@@ -18722,7 +20646,9 @@ function buildGuidePage(pageCtx = {}) {
     <ul>
       <li><b class=\"k\">Turnstile 小程序验证（推荐）：</b>访客点验证卡下方的「🔐 点我完成人机验证」按钮，弹出一个小页面自动完成人机校验，几秒通过，体验最顺。验证链接绑定访客本人，必须在 Telegram 里点开，转发给别人或用浏览器打开都用不了。</li>
       <li><b class=\"k\">静态问答验证：</b>你出一道题，访客答对才放行；答案可以准备多个，用竖线 <code>|</code> 分隔，答中任意一个都算对。连着答错 5 次会被锁定 30 分钟（防有人对着答案穷举），锁定期间他发什么都不会有回应，过后自动解锁。次数和时长可以在管理台「基础配置」里改。注意：自带的示例题答案就写在机器人简介里、人人可查，正式用问答模式前，务必把问题和答案换成你自己的（答案还是默认值时，管理台会标红提醒）。</li>
-            <li><b class=\"k\">顺序点击验证：</b>不用打开网页、也不用打字：机器人发一条带九宫格按钮的消息，访客按正文给出的顺序、在 60 秒内点完 4–5 个同类 emoji 即通过；每点对一个，盘面会重新洗牌；点错会换一整道新题，连错锁定与静态问答共用同一套次数与时长设置。</li>
+      <li><b class=\"k\">顺序点击验证：</b>不用打开网页、也不用打字：机器人发一条带九宫格按钮的消息，访客按正文给出的顺序、在 60 秒内点完 4–5 个同类 emoji 即通过；每点对一个，盘面会重新洗牌；点错会换一整道新题，连错锁定与静态问答共用同一套次数与时长设置。</li>
+      <li><b class=\"k\">随机选择题验证（v1.8.0）：</b>机器人从题库里随机抽一道题，发出一组 2×2 的单选按钮（选项顺序随机洗牌）；答对即通过，答错原地换新题并共用连错锁定规则。内置 15 道中文常识默认题库，也可在管理台自定义（最多 50 题）。</li>
+      <li><b class=\"k\">验证期消息暂存自动补发：</b>在 Turnstile / 顺序点击 / 随机选择题模式下，未验证访客直接发送的普通消息会只暂存消息 ID（不存正文），验证通过后自动按顺序补发进访客话题并回执提醒（默认最多 5 条、10 分钟内有效，可在管理台调整或关闭）。</li>
 <li><b class=\"k\">在哪里切换：</b>网页管理台 → 基础配置 → 验证方式。选了 Turnstile 后，问题和答案两项会自动隐藏；如果还没配好 Turnstile 密钥，验证不会自动降级成问答（默认答案公开可抄，降级等于没验证）：访客会看到「验证服务尚未配置完成」的提示，机器人也会私聊提醒你补齐密钥、或改选静态问答 / 顺序点击。</li>
       <li><b class=\"k\">让某人重新验证：</b>打开他的话题，发送 <code>/reverify</code>，他下一次发消息前要重新过一遍验证。</li>
       <li><b class=\"k\">自己先试一遍：</b>私聊发送 <code>/testverify</code> 会拿到一个测试验证链接，点开能看到访客眼中的验证页长什么样；测试模式只是看看样子，不会真的放行或记录任何人。</li>
@@ -18742,6 +20668,8 @@ function buildGuidePage(pageCtx = {}) {
       <li><b class=\"k\">删消息两边一起删：</b>在话题里回复选中要删的那条消息，再发 <code>/delete</code>，两边同时删除。注意：访客私聊那边的原消息只能删 48 小时以内的，超了删不掉时会在话题里留一行说明。</li>
       <li><b class=\"k\">整段对话清空：</b>在话题里发 <code>/clear</code> 并点确认，会把这个话题里的转发副本和访客私聊里的聊天副本成批删掉，欢迎消息、验证卡这类机器人单独记账的流程消息、还有熔断期间发出的回复卡也一并删掉（访客发的那条 /start 在机器人应答时就已删掉，不会留到清空时才发现删不掉），话题本身保留、之后还能接着聊；48 小时前的私聊消息删不掉，清完会在话题里报告删了多少、多少删不掉。这个操作只有主管理员能做，协管员发命令或点确认都会被拦下。</li>
       <li><b class=\"k\">表情回应会同步：</b>你给某条消息贴的 emoji，对方那边也会贴上（会显示成机器人贴的，因为 Telegram 只允许机器人以自己的名义贴）。</li>
+      <li><b class=\"k\">相册（媒体组）聚合转发：</b>访客或管理员一次发多张图片/视频组成的相册时，机器人会在短暂聚合（约 1.8 秒）后使用 <code>copyMessages</code> 原样保持相册排版转发到对侧，并逐条补齐双向配对（不存说明文字与文件 ID）；如需关闭，可在管理台「参数与开关」调整。</li>
+      <li><b class=\"k\">工单式软关闭 / 结单：</b>在访客话题发送 <code>/close</code> 可将该访客标记为「已结单」并关闭话题，期间对方再发消息会收到结单提示（3 分钟节流）且不转发；发 <code>/open</code> 重新开启对话。也可以在管理台设置「手动关闭话题时的联动行为」为「关闭即结单」。</li>
       <li><b class=\"k\">拉黑有提醒：</b>访客把机器人拉黑时，他的话题里会出现 🚫 提醒；他取消拉黑时有 ✅ 提醒，不用你去猜他还在不在；发出 ✅ 提醒的同时，之前那条 🚫 提醒会被一并删掉，话题里只留最新状态。如果他拉黑之前已经通过验证，拉黑的那一刻验证会被一并重置：改回待验证、信任一并撤销、没用掉的通行证作废，🚫 提醒里会写明已经重置。他之后解除拉黑也不会自动恢复，回来发消息时要重新过一遍验证。已经被你拉黑的人不受这条影响，不会因为拉黑机器人被改成待验证。</li>
       <li><b class=\"k\">转发失败有提醒：</b>投票、位置、游戏这类本体转不过来的消息，会在话题里落一张占位卡、访客那边也会收到一句提示（见文末「不支持清单」）；其他复制失败会在话题里留一行 ⚠️ 提醒你留意；要是在群里手动关闭了某个话题，访客再发消息时机器人会先把话题重新打开再投递，不会另建新话题；访客短时间内发得太频繁时，超出部分会被限流丢弃，并在话题里提醒一次。</li>
       <li><b class=\"k\">命令回执不留痕：</b>你在话题里发出的命令消息，会在处理后立即被撤回；/note 的查看与保存、/notedelete、/reverify、/ban、/unban、/card 重建、话题里 /pause 与 /resume 的结果提示，还有打错命令时的「未识别的命令」提示，都是短暂显示，约 5 秒后自动删除，话题里不会堆积这类回执。例外：/note 保存失败（比如备注超长）时，命令原文会保留下来，方便你照着改短了重发。</li>
@@ -18760,6 +20688,11 @@ function buildGuidePage(pageCtx = {}) {
     <div class=\"cmd\"><code>/clear</code><div>清空和这位访客的整段聊天记录：话题里的转发副本和访客私聊里的副本一起删（会先弹确认按钮），私聊里的欢迎消息、验证卡与熔断回复卡也一并删掉，话题和访客档案保留；私聊里 48 小时前的消息删不掉，清完会报告条数。</div></div>
     <div class=\"cmd\"><code>/card</code><div>重新生成这个话题的资料卡。</div></div>
     <div class=\"cmd\"><code>/reverify</code><div>让这位访客重新做一次验证。</div></div>
+    <div class=\"cmd\"><code>/close</code><div>关闭当前访客对话（工单结单），同时关闭话题并通知访客（管理员与协管员可用）。</div></div>
+    <div class=\"cmd\"><code>/open</code><div>重新开启当前访客对话，同时重开话题并通知访客。</div></div>
+    <div class=\"cmd\"><code>/trust</code><div>将当前访客设为信任访客（仅主管理员可用，未验证者直接通过并补发暂存消息）。</div></div>
+    <div class=\"cmd\"><code>/untrust</code><div>取消当前访客的信任标记（仅主管理员可用）。</div></div>
+    <div class=\"cmd\"><code>/cleanup</code><div>巡检并清理群内已被手动删除的失效话题映射（仅主管理员可用，群内通用话题与访客话题均可发）。</div></div>
     <div class=\"cmd\"><code>/note 内容</code><div>给这位访客存一条只有管理员看得到的备注（如「老客户，注意时效」）；只发 /note 是查看，/notedelete 是删除。备注除了显示在资料卡上，还会同步到话题名最前面（格式「备注｜名字 (ID)」），在群的话题列表里一眼就能看到。</div></div>
     <p style=\"margin-top:10px\">在<b class=\"k\">私聊</b>里用的命令：</p>
     <div class=\"cmd\"><code>/start</code><div>打开主菜单。</div></div>
@@ -18774,14 +20707,14 @@ function buildGuidePage(pageCtx = {}) {
     <h2>🛠 网页管理台</h2>
     <p>从主菜单打开，<b class=\"k\">只有主管理员能进</b>。所有设置都集中在这里，改完点对应的「保存」立即生效：</p>
     <ul>
-      <li><b class=\"k\">基础配置：</b>欢迎消息、验证方式与题目、已验证超时清理（两种）。删档版填一个天数（比如 90），长期没动静的访客会被自动清除并释放位置；填 0 表示永不自动清。注意：被清掉的人下次再来会新建一个话题，老话题会留着当存档。另有温和版「改回待验证」：同样在基础配置里填天数，到期只把人改回待验证，档案、备注与话题都留着，对方回来重新验证后还在原话题继续聊；两种可以同时开，一般温和版的天数设得更小。这一区还管参数与开关：转发限流的强度、通行证与验证链接的有效期、问答锁定的次数与时长、命令回执停留几秒（数字都带安全范围，填超了不保存），以及功能开关：反应同步、转发失败提醒、拉黑提醒，用不上哪个就关掉。（编辑标记不在开关之列：编辑同步成功就自动在被改消息下方附上「✍🏼已编辑」标记，两个方向都一样。）</li>
+      <li><b class=\"k\">基础配置：</b>欢迎消息、验证方式与题目（Turnstile / 静态问答 / 顺序点击 / 随机选择题；选随机选择题时会展开题库管理面板，支持增删自定义题与一键恢复内置 15 题）、已验证超时清理（两种）。删档版填一个天数（比如 90），长期没动静的访客会被自动清除并释放位置；填 0 表示永不自动清。注意：被清掉的人下次再来会新建一个话题，老话题会留着当存档。另有温和版「改回待验证」：同样在基础配置里填天数，到期只把人改回待验证，档案、备注与话题都留着，对方回来重新验证后还在原话题继续聊；两种可以同时开，一般温和版的天数设得更小。这一区还管参数与开关：转发限流的强度、通行证与验证链接的有效期、问答锁定的次数与时长、命令回执停留几秒、验证期暂存补发开关与条数上限（1–10）、相册媒体组聚合转发开关、关闭话题联动行为（自动重开 / 关闭即结单）、是否拦截访客未知 / 命令（数字都带安全范围，填超了不保存），以及功能开关：反应同步、转发失败提醒、拉黑提醒，用不上哪个就关掉。（编辑标记不在开关之列：编辑同步成功就自动在被改消息下方附上「✍🏼已编辑」标记，两个方向都一样。）</li>
       <li><b class=\"k\">类型过滤：</b>不想转发的消息类型（贴纸、语音、视频等）在这里关掉，对方发了也不会过到对面去。</li>
       <li><b class=\"k\">屏蔽关键词：</b>访客的话里出现关键词会被拦下并记一次数，次数达到你设的阈值就自动拉黑他，口径与手动拉黑完全一致（新消息即删、同样发送拉黑通知）。已信任的访客不在此列：对他们不拦截、不计数、不自动拉黑。不会写正则表达式也没关系，直接填普通词句就行。</li>
       <li><b class=\"k\">自动回复：</b>访客的话包含某个词时，机器人自动回一句你预设的话（比如包含「价格」就自动回价目说明）。</li>
       <li><b class=\"k\">协管员：</b>把帮你接待的人的 Telegram 数字 ID 填进来（多个用逗号隔开）。协管员能在话题里回复、用命令、贴表情，但进不了网页管理台，也看不到访客列表；这一区还有一份「成员看门狗豁免名单」，把合法的其他机器人或账号 ID 填进去，它们进管理群时就不会触发成员告警。</li>
       <li><b class=\"k\">服务熔断：</b>被消息轰炸时在这里一键暂停机器人（或用 /pause 命令），可设定暂停时长、到期自动恢复；还能设置暂停期间给访客的回复语句，或关掉回复保持完全静默。</li>
-      <li><b class=\"k\">文案与呈现：</b>机器人对访客说的话大多能改成你自己的口气：管理台可配文案共 19 项，欢迎消息在「基础配置」、熔断期间回复在「服务熔断」，其余都在这一区——答错提示与锁定提示、人机验证卡正文、通行证送达、熔断恢复、熔断编辑警告、拉黑 / 解除拉黑提醒、发给访客的拉黑 / 除黑通知、关键词命中与类型过滤的拒绝提示（类型过滤分发送类与转发类两条模板）、特殊类型无法转达提示；话题名的样式（备注在前还是名字在前、带不带 ID）、主菜单上显示哪些按钮、访客列表默认排序与每页条数、时间显示的时区（默认 Asia/Singapore），也都在这里。</li>
-      <li><b class=\"k\">安全与审计：</b>网页链接万一泄露（截图、转发、浏览器历史都可能漏出去），可以在这里一键让访客列表 / 网页管理台 / 新手引导某一页的已发链接全部失效，再重新发送 /start 换新链接；谁在什么时候做过删除、发通行证、改配置这类敏感操作，这里也留有一份审计记录可查（保留 90 天）。吊销只影响网页链接，验证链接与一次性通行证不受影响；若怀疑签名密钥泄露，仅吊销不够，需要到 Cloudflare 换掉 LINK_SECRET（未设置时为 WEBHOOK_SECRET）并用新值重跑一次 setWebhook，旧签名才会全部作废。</li>
+      <li><b class=\"k\">文案与呈现：</b>机器人对访客说的话大多能改成你自己的口气：管理台可配文案共 22 项，欢迎消息在「基础配置」、熔断期间回复在「服务熔断」，其余都在这一区——答错提示与锁定提示、人机验证卡正文、通行证送达、熔断恢复、熔断编辑警告、拉黑 / 解除拉黑提醒、发给访客的拉黑 / 除黑通知、关键词命中与类型过滤的拒绝提示（类型过滤分发送类与转发类两条模板）、特殊类型无法转达提示、验证期消息补发回执、对话结单提示与重新开启提示；话题名的样式（备注在前还是名字在前、带不带 ID）、主菜单上显示哪些按钮、访客列表默认排序与每页条数、时间显示的时区（默认 Asia/Singapore），也都在这里。</li>
+      <li><b class=\"k\">安全与审计：</b>网页链接万一泄露（截图、转发、浏览器历史都可能漏出去），可以在这里一键让访客列表 / 网页管理台 / 新手引导某一页的已发链接全部失效，再重新发送 /start 换新链接；这里也提供「🧹 失效话题巡检」工具，可分批无副作用地探测并清理群内已手动删除的孤儿话题映射（保留访客档案与备注）；谁在什么时候做过删除、发通行证、改配置、结单变更、失效话题巡检这类敏感操作，这里也留有一份审计记录可查（保留 90 天）。吊销只影响网页链接，验证链接与一次性通行证不受影响；若怀疑签名密钥泄露，仅吊销不够，需要到 Cloudflare 换掉 LINK_SECRET（未设置时为 WEBHOOK_SECRET）并用新值重跑一次 setWebhook，旧签名才会全部作废。</li>
     </ul>
     <div class=\"tip\">${pageCtx.appMode ? '你现在是在小程序里打开管理台：登录会话有效 6 小时，外壳会在到期前自动换新；万一页面提示失效，关掉小程序重新打开、或点小程序顶部的「重新进入」即可。' : '管理台的网页链接 10 分钟过期；剩不到 2 分钟时，页面顶部会先亮一条横幅提醒；打开时、或者开着页面闲置超时后保存时，都会提示过期，重新发送 /start、在新主菜单上重新打开就行。'}</div>
   </section>
@@ -18792,8 +20725,8 @@ function buildGuidePage(pageCtx = {}) {
       <li><b class=\"k\">两个标签页：</b>「访客列表」和「数据统计」，默认打开列表页，点顶部标签切换。</li>
       <li><b class=\"k\">找人：</b>页面右下角有一组浮动按钮：点放大镜会展开搜索框，可以按名字、用户名、数字 ID、甚至你写的备注来搜，搜索词生效时收起的按钮上会亮蓝点提醒；列表往下翻一段后，组里还会出现一个回顶按钮。这组按钮可以长按拖动摆放：按住任意一颗拖动、松手吸附到屏幕左侧或右侧，觉得挡住列表就把它挪开；展开搜索时它回到输入法上方（靠左时搜索框改为向右展开），收起回到放它的位置，拖回右下角原位会恢复自动避让分页条；关掉页面再打开则回到原位。页眉下方的「全部 / 已验证 / 待验证 / 已拉黑 / 被拉黑」是快速筛选（「被拉黑」列的是拉黑了机器人的人）；筛选下方的一行按钮管排序——左半选按最后活跃还是首次来访（第一次与机器人互动的时间）排，右半选倒序还是正序。在列表上左右滑动，也能在五个筛选和「数据统计」之间切换。翻页除了点上一页 / 下一页，分页条上的页码下拉可以直接跳到任意一页。</li>
       <li><b class=\"k\">位置会记住：</b>每个筛选与搜索组合下翻到的页码和滚动位置都会被记住，切去别处再切回来，会自动回到离开时的位置（内容是重新拉取的新数据）；手动更换排序会清掉全部位置记忆，各视图都从第一页重新开始。</li>
-      <li><b class=\"k\">对某个人操作：</b>每行的按钮按对方当前的状态显示，用不上的就不出现。「备注」和「删除」一直都在：「备注」写一句只有管理员看得到的话，会同步显示到他的资料卡上；「删除」里“仅删除记录”只删机器人这边的档案，话题和聊天记录都不动，“连话题、私聊一起清空”会连群里的话题、和访客与机器人私聊里的聊天副本一起清掉，私聊里的欢迎消息、验证卡与熔断回复卡也一并删掉，私聊里 48 小时前的消息删不掉，清完会报告条数。有话题时还有「话题」，一键跳到话题群里和他的对话。「重置验证」（让他重新验证）只在对方已验证时出现：还没验证的人点它没有意义，还可能误伤他没用掉的通行证，所以不显示。「🎫 通行证」只在对方还没通过验证、没有被你拉黑、也没有拉黑机器人时出现：给他发一张一次性通行证，他点开确认即可通过。发完通行证后，他那一行会出现「🎫 已发证 · 剩 N 分钟」徽标，按钮变成「🎫 重新发放」，他用证通过后徽标自动消失。「🤝 信任」只有一个信任开关：免验证、免转发限流、免类型过滤、免超时清理，见「验证」一节；关键词自动拉黑对他同样无效。对方已被你拉黑时要先除黑才能设信任，所以拉黑中又还没设信任的人不显示这颗按钮；已经设了信任的人，仍可点「↩️ 取消信任」收回。「🚫 拉黑 / ✅ 除黑」与 /ban、/unban 同一套拉黑：拉黑后他再发来的新消息会被立即删掉；除黑时他会收到一条除黑通知。设为信任的人行上会挂「🤝 已信任」徽标，拉黑中的人挂「已拉黑」徽标。</li>
-      <li><b class=\"k\">统计页：</b>总览一排九个数字，排在前面的是和列表筛选对应的五个：访客总数、已验证、待验证、已拉黑、被拉黑，后面是未开始、已信任、建有专属话题的人数和没用掉的通行证数；再往下是过去 24 小时、7 天、30 天分别新增了多少人、多少人活跃（活跃还分新客和老客）、收发了多少条消息。这九个数字都能点：前五个点开会直接切到访客列表并选中对应筛选；后四个在列表里没有单独的筛选，点开会整页推入一个只属于这批人的名单页——顶部是返回箭头、人群名和紧跟在名字后面的人数，名单上方有和访客列表同一条排序栏（按最后活跃或首次来访、正序或倒序），两边共用一份排序设置：在这边改了排序，回到访客列表也是这个顺序，反过来也一样；点返回箭头回到统计页。提醒一句：消息量是按转发记录数的，系统只留最近 90 天，所以统计最多往前看 90 天。</li>
+      <li><b class=\"k\">对某个人操作：</b>每行的按钮按对方当前的状态显示，用不上的就不出现。「备注」和「删除」一直都在：「备注」写一句只有管理员看得到的话，会同步显示到他的资料卡上；「删除」里“仅删除记录”只删机器人这边的档案，话题和聊天记录都不动，“连话题、私聊一起清空”会连群里的话题、和访客与机器人私聊里的聊天副本一起清掉，私聊里的欢迎消息、验证卡与熔断回复卡也一并删掉，私聊里 48 小时前的消息删不掉，清完会报告条数。有话题时还有「话题」，一键跳到话题群里和他的对话。「重置验证」（让他重新验证）只在对方已验证时出现：还没验证的人点它没有意义，还可能误伤他没用掉的通行证，所以不显示。「🎫 通行证」只在对方还没通过验证、没有被你拉黑、也没有拉黑机器人时出现：给他发一张一次性通行证，他点开确认即可通过。发完通行证后，他那一行会出现「🎫 已发证 · 剩 N 分钟」徽标，按钮变成「🎫 重新发放」，他用证通过后徽标自动消失。「🤝 信任」只有一个信任开关：免验证、免转发限流、免类型过滤、免超时清理，见「验证」一节；关键词自动拉黑对他同样无效。对方已被你拉黑时要先除黑才能设信任，所以拉黑中又还没设信任的人不显示这颗按钮；已经设了信任的人，仍可点「↩️ 取消信任」收回。「🔒 结单 / 🔓 重开」在访客未被拉黑时显示，用于工单式关闭/重新开启对话（同步开关话题并通知访客），结单中的人行上会挂「🔒 已结单」徽标。「🚫 拉黑 / ✅ 除黑」与 /ban、/unban 同一套拉黑：拉黑后他再发来的新消息会被立即删掉；除黑时他会收到一条除黑通知。设为信任的人行上会挂「🤝 已信任」徽标，拉黑中的人挂「已拉黑」徽标。</li>
+      <li><b class=\"k\">统计页：</b>总览一排十个数字，排在前面的是和列表筛选对应的五个：访客总数、已验证、待验证、已拉黑、被拉黑，后面是未开始、已信任、已结单、建有专属话题的人数和没用掉的通行证数；再往下是过去 24 小时、7 天、30 天分别新增了多少人、多少人活跃（活跃还分新客和老客）、收发了多少条消息。这十个数字都能点：前五个点开会直接切到访客列表并选中对应筛选；后五个在列表里没有单独的筛选，点开会整页推入一个只属于这批人的名单页——顶部是返回箭头、人群名和紧跟在名字后面的人数，名单上方有和访客列表同一条排序栏（按最后活跃或首次来访、正序或倒序），两边共用一份排序设置：在这边改了排序，回到访客列表也是这个顺序，反过来也一样；点返回箭头回到统计页。提醒一句：消息量是按转发记录数的，系统只留最近 90 天，所以统计最多往前看 90 天。</li>
     </ul>
   </section>
 
@@ -19007,6 +20940,7 @@ function buildPanelPage(pageCtx = {}) {
       <option value="turnstile">Turnstile 小程序验证</option>
       <option value="quiz">静态问答验证</option>
       <option value="sequence">顺序点击验证</option>
+      <option value="choice">随机选择题验证（按钮单选）</option>
     </select>
     <div class="hint" id="vmode_hint"></div>
     <button class="save" data-k="verify_mode" data-t="f_verifymode">保存</button>
@@ -19019,6 +20953,21 @@ function buildPanelPage(pageCtx = {}) {
     <label>验证答案（多个答案用 | 分隔）</label>
     <input type="text" id="f_verifa">
     <button class="save" data-k="verif_a" data-t="f_verifa">保存</button>
+    </div>
+    <div id="w_choice" style="display:none">
+    <label>📋 随机选择题题库管理</label>
+    <div class="hint" id="ch_status">当前使用内置默认题库</div>
+    <div id="ch_list"></div>
+    <label>新增题目：题干</label>
+    <input type="text" id="ch_q" placeholder="例如：一年有多少个月？">
+    <label>正确答案</label>
+    <input type="text" id="ch_a" placeholder="例如：12 个月">
+    <label>干扰项（填 2～3 个，前两项必填）</label>
+    <input type="text" id="ch_w1" placeholder="干扰项 1（必填）">
+    <input type="text" id="ch_w2" placeholder="干扰项 2（必填）" style="margin-top:6px">
+    <input type="text" id="ch_w3" placeholder="干扰项 3（选填）" style="margin-top:6px">
+    <button class="save" id="ch_add">添加题目</button>
+    <button class="save danger" id="ch_reset">恢复内置题库</button>
     </div>
     <label>已验证超时清理（天，0 = 永不自动清理）</label>
     <input type="number" id="f_ttl" min="0" max="3650" step="1">
@@ -19060,6 +21009,24 @@ function buildPanelPage(pageCtx = {}) {
     <label>拉黑 / 解除拉黑提醒</label>
     <select id="t_blocknotice"><option value="true">开启</option><option value="false">关闭</option></select>
     <button class="save" data-k="block_notice_enabled" data-t="t_blocknotice">保存</button>
+    <label>验证期消息暂存自动补发（仅存消息 ID，不存正文）</label>
+    <select id="t_pendingreplay"><option value="true">开启</option><option value="false">关闭</option></select>
+    <button class="save" data-k="pending_replay_enabled" data-t="t_pendingreplay">保存</button>
+    <label>验证期暂存消息上限（1～10 条）</label>
+    <input type="number" id="t_pendingmax" min="1" max="10" step="1">
+    <button class="save" data-k="pending_max_msgs" data-t="t_pendingmax">保存</button>
+    <label>媒体组（相册）聚合转发（双向）</label>
+    <select id="t_mgmerge"><option value="true">开启</option><option value="false">关闭</option></select>
+    <button class="save" data-k="media_group_merge_enabled" data-t="t_mgmerge">保存</button>
+    <label>手动关闭话题时的联动行为</label>
+    <select id="t_topicclose">
+      <option value="reopen">自动重开话题（默认）</option>
+      <option value="close_chat">关闭即结单，拒收新消息</option>
+    </select>
+    <button class="save" data-k="topic_close_behavior" data-t="t_topicclose">保存</button>
+    <label>静默拦截访客未知 / 命令（保留 /start）</label>
+    <select id="t_ignoreslash"><option value="true">开启</option><option value="false">关闭</option></select>
+    <button class="save" data-k="ignore_visitor_slash_cmd" data-t="t_ignoreslash">保存</button>
     <div class="hint">数字参数都带安全范围，超出范围会报错不保存；开关关掉后对应功能整体停用，随时可以再打开。</div>
   </section>
 
@@ -19174,6 +21141,16 @@ function buildPanelPage(pageCtx = {}) {
     <label>特殊类型无法转达提示（发给访客）</label>
     <textarea id="s_unsup" rows="2"></textarea>
     <button class="save" data-k="unsupported_notice_text" data-t="s_unsup">保存</button>
+    <label>验证期消息补发回执（发给访客）</label>
+    <textarea id="s_preplay" rows="2"></textarea>
+    <div class="hint">{count} 会替换成实际补发的消息条数；不写占位符就按原文发送。</div>
+    <button class="save" data-k="pending_replayed_text" data-t="s_preplay">保存</button>
+    <label>对话已结单提示（访客在结单期间发消息时收到）</label>
+    <textarea id="s_cclosed" rows="2"></textarea>
+    <button class="save" data-k="chat_closed_text" data-t="s_cclosed">保存</button>
+    <label>对话重新开启提示（管理员重开对话时发给访客）</label>
+    <textarea id="s_creopen" rows="2"></textarea>
+    <button class="save" data-k="chat_reopened_text" data-t="s_creopen">保存</button>
     <label>话题名样式</label>
     <select id="s_title">
       <option value="note_first">备注｜名字 (ID)（现行）</option>
@@ -19225,6 +21202,11 @@ function buildPanelPage(pageCtx = {}) {
     <button class="save danger" id="revoke_guide">吊销新手引导链接</button>
     <button class="save danger" id="revoke_panel">吊销管理台链接（本页也会失效）</button>
     <div class="hint">吊销只让已发出的对应网页链接失效；验证链接与一次性通行证不受影响。若怀疑签名密钥泄露，仅吊销不够：请到 Cloudflare 把 LINK_SECRET（未设置 LINK_SECRET 时为 WEBHOOK_SECRET）换成新值，并用新值重跑一次 setWebhook，之后所有旧签名（含验证与通行证链接）全部作废。</div>
+    <label>🧹 失效话题巡检</label>
+    <div class="hint">分批（每批 15 人）无副作用探测带话题的访客记录，清理在群内已被手动删除的孤儿话题映射（保留访客档案与备注，不会误伤有效或已关闭的话题）。</div>
+    <button class="save" id="cleanup_start">🔍 开始巡检失效话题</button>
+    <button class="save" id="cleanup_next" style="display:none">➡️ 继续下一批</button>
+    <div id="cleanup_out" class="hint"></div>
     <label>管理操作审计（每页 100 条，保留 90 天）</label>
     <div class="hint">删除访客、发通行证、改信任与拉黑、改配置、吊销链接的成功与失败都会记在这里。只记谁在何时对谁做了什么，不记备注内容与配置值。</div>
     <input type="text" id="audit_f_admin" placeholder="按管理员 ID 筛选（可空）">
@@ -19250,7 +21232,7 @@ var FILTER_DEFS = [
   ['enable_group_forwarding', '群组转发'],
   ['enable_channel_forwarding', '频道转发']
 ];
-var KW = [], RP = [];
+var KW = [], RP = [], CH = [], CH_DEFAULT_COUNT = 15;
 
 function toast(msg) {
   var t = document.getElementById('toast');
@@ -19364,6 +21346,48 @@ function renderRp() {
   });
 }
 
+function renderChoiceQuestions() {
+  var st = document.getElementById('ch_status');
+  var box = document.getElementById('ch_list');
+  if (!box) return;
+  if (st) {
+    st.textContent = CH.length
+      ? '当前使用自定义题库（共 ' + CH.length + ' 题 / 上限 50 题）。'
+      : '当前使用内置默认题库（共 ' + CH_DEFAULT_COUNT + ' 题）；添加自定义题目后将优先使用自定义题库。';
+  }
+  box.textContent = '';
+  if (!CH.length) {
+    var e = document.createElement('div');
+    e.className = 'empty';
+    e.textContent = '暂无自定义题目（运行时使用内置默认题库）';
+    box.appendChild(e);
+    return;
+  }
+  CH.forEach(function (q, i) {
+    var row = document.createElement('div');
+    row.className = 'item';
+    var tx = document.createElement('div');
+    tx.className = 'tx';
+    tx.textContent = (i + 1) + '. ' + q.q;
+    var sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = '✅ ' + q.a + ' ｜ 干扰：' + (q.wrong || []).join(' / ');
+    tx.appendChild(sub);
+    row.appendChild(tx);
+    var b = document.createElement('button');
+    b.textContent = '删除';
+    b.onclick = function () {
+      b.disabled = true;
+      mintThen('/api/config/list', 'config_list', 'choice_questions', { op: 'delete', item: String(q.q || '') }, { key: 'choice_questions', op: 'delete', index: i }).then(function (d) {
+        if (d.ok) { CH = d.choiceQuestions || []; CH_DEFAULT_COUNT = d.defaultChoiceCount || CH_DEFAULT_COUNT; toast('已删除'); renderChoiceQuestions(); }
+        else { b.disabled = false; toast('删除失败：' + (d.error || '')); }
+      });
+    };
+    row.appendChild(b);
+    box.appendChild(row);
+  });
+}
+
 function renderFilters(vals) {
   var box = document.getElementById('filters');
   box.textContent = '';
@@ -19462,6 +21486,53 @@ document.getElementById('rp_add').onclick = function () {
   });
 };
 
+document.getElementById('ch_add').onclick = function () {
+  var qEl = document.getElementById('ch_q');
+  var aEl = document.getElementById('ch_a');
+  var w1El = document.getElementById('ch_w1');
+  var w2El = document.getElementById('ch_w2');
+  var w3El = document.getElementById('ch_w3');
+  var q = qEl.value.trim();
+  var a = aEl.value.trim();
+  var w1 = w1El.value.trim();
+  var w2 = w2El.value.trim();
+  var w3 = w3El.value.trim();
+  if (!q || !a || !w1 || !w2) { toast('请填写题干、正确答案和至少 2 个干扰项'); return; }
+  var wrong = [w1, w2];
+  if (w3) wrong.push(w3);
+  var btn = this;
+  btn.disabled = true;
+  mintThen('/api/config/list', 'config_list', 'choice_questions', { op: 'add', q: q, a: a, wrong: wrong }, { key: 'choice_questions', op: 'add', q: q, a: a, wrong: wrong }).then(function (d) {
+    btn.disabled = false;
+    if (d.ok) {
+      CH = d.choiceQuestions || [];
+      CH_DEFAULT_COUNT = d.defaultChoiceCount || CH_DEFAULT_COUNT;
+      qEl.value = ''; aEl.value = ''; w1El.value = ''; w2El.value = ''; w3El.value = '';
+      toast('题目已添加');
+      renderChoiceQuestions();
+    } else {
+      toast('添加失败：' + (d.error || ''));
+    }
+  }).catch(function () { btn.disabled = false; toast('添加失败'); });
+};
+
+document.getElementById('ch_reset').onclick = function () {
+  if (!confirm('确认清空自定义选择题并恢复使用内置默认题库？')) return;
+  var btn = this;
+  btn.disabled = true;
+  mintThen('/api/config/list', 'config_list', 'choice_questions', { op: 'reset' }, { key: 'choice_questions', op: 'reset' }).then(function (d) {
+    btn.disabled = false;
+    if (d.ok) {
+      CH = [];
+      CH_DEFAULT_COUNT = d.defaultChoiceCount || CH_DEFAULT_COUNT;
+      toast('已恢复内置默认题库');
+      renderChoiceQuestions();
+    } else {
+      toast('恢复失败：' + (d.error || ''));
+    }
+  }).catch(function () { btn.disabled = false; toast('恢复失败'); });
+};
+
 document.getElementById('admins_clear').onclick = function () {
   saveConfig('authorized_admins', '').then(function (d) {
     if (d.ok) { document.getElementById('f_admins').value = ''; toast('协管员已清空'); }
@@ -19510,14 +21581,20 @@ function refreshVmodeHint() {
     msg = '⚠️ 未生效：尚未配置 Turnstile 密钥，访客将无法完成验证（不再自动回退问答）。请补齐密钥，或改选其他验证方式。';
   } else if (mode === 'quiz' && vmodeAnswerIsDefault) {
     msg = '⚠️ 当前验证答案还是默认值：默认问题与答案都是公开的，照抄即可通过，等于没有验证。请在下方把验证答案改掉。';
+  } else if (mode === 'choice') {
+    msg = CH.length ? '当前使用自定义选择题题库（' + CH.length + ' 题）。' : '当前使用内置默认题库（' + CH_DEFAULT_COUNT + ' 题），可在下方管理。';
   }
   el.textContent = msg;
-  el.style.color = msg ? '#ff8a8a' : '';
+  el.style.color = (mode === 'choice') ? '' : (msg ? '#ff8a8a' : '');
 }
 function applyVmode() {
-  var quiz = document.getElementById('f_verifymode').value === 'quiz';
+  var v = document.getElementById('f_verifymode').value;
+  var quiz = v === 'quiz';
+  var choice = v === 'choice';
   document.getElementById('w_verifq').style.display = quiz ? '' : 'none';
   document.getElementById('w_verifa').style.display = quiz ? '' : 'none';
+  var wc = document.getElementById('w_choice');
+  if (wc) wc.style.display = choice ? '' : 'none';
   refreshVmodeHint();
 }
 document.getElementById('f_verifymode').addEventListener('change', applyVmode);
@@ -19588,6 +21665,11 @@ fetch('/api/config?' + qs.toString())
     setVal('t_reaction', d.reaction_sync_enabled ? 'true' : 'false');
     setVal('t_relayfail', d.relay_fail_notice_enabled ? 'true' : 'false');
     setVal('t_blocknotice', d.block_notice_enabled ? 'true' : 'false');
+    setVal('t_pendingreplay', d.pending_replay_enabled !== false ? 'true' : 'false');
+    setVal('t_pendingmax', d.pending_max_msgs || 5);
+    setVal('t_mgmerge', d.media_group_merge_enabled !== false ? 'true' : 'false');
+    setVal('t_topicclose', d.topic_close_behavior === 'close_chat' ? 'close_chat' : 'reopen');
+    setVal('t_ignoreslash', d.ignore_visitor_slash_cmd ? 'true' : 'false');
     setVal('s_vwrong', d.quiz_wrong_text || '');
     setVal('s_restored', d.pause_restored_text || '');
     setVal('s_pausewarn', d.pause_warn_text || '');
@@ -19602,6 +21684,9 @@ fetch('/api/config?' + qs.toString())
     setVal('s_fsend', d.filter_send_text || '');
     setVal('s_ffwd', d.filter_forward_text || '');
     setVal('s_unsup', d.unsupported_notice_text || '');
+    setVal('s_preplay', d.pending_replayed_text || '');
+    setVal('s_cclosed', d.chat_closed_text || '');
+    setVal('s_creopen', d.chat_reopened_text || '');
     setVal('s_title', d.topic_title_style || 'note_first');
     setVal('m_panel', d.menu_buttons && d.menu_buttons.panel ? 'true' : 'false');
     setVal('m_list', d.menu_buttons && d.menu_buttons.list ? 'true' : 'false');
@@ -19613,9 +21698,13 @@ fetch('/api/config?' + qs.toString())
     setVal('s_tz', d.display_tz || 'Asia/Singapore');
     KW = d.keywords || [];
     RP = d.autoReplies || [];
+    CH = d.choiceQuestions || [];
+    CH_DEFAULT_COUNT = d.defaultChoiceCount || 15;
     renderFilters(d.filters || {});
     renderKw();
     renderRp();
+    renderChoiceQuestions();
+    refreshVmodeHint();
     var secs = document.querySelectorAll('section');
     for (var j = 0; j < secs.length; j++) secs[j].hidden = false;
     pSpy();
@@ -19879,7 +21968,48 @@ document.getElementById('revoke_panel').onclick = function () { revokeLinks('pan
 document.getElementById('revoke_usrlist').onclick = function () { revokeLinks('usrlist', '访客列表'); };
 document.getElementById('revoke_guide').onclick = function () { revokeLinks('guide', '新手引导'); };
 
-var AUDIT_ACTION = { config_set: '改配置', delete: '删除访客', pass: '发通行证', trust: '信任变更', block: '拉黑变更', revoke_links: '吊销链接' };
+var cleanupCursor = '';
+var cleanupTotalScanned = 0;
+var cleanupTotalCleaned = 0;
+function runCleanupTopics(cursor) {
+  var startBtn = document.getElementById('cleanup_start');
+  var nextBtn = document.getElementById('cleanup_next');
+  var out = document.getElementById('cleanup_out');
+  if (!cursor) { cleanupTotalScanned = 0; cleanupTotalCleaned = 0; }
+  startBtn.disabled = true;
+  nextBtn.disabled = true;
+  out.textContent = '巡检中，请稍候…';
+  mintThen('/api/maintenance/cleanup-topics', 'cleanup_topics', 'topics', { cursor: String(cursor || '') }, { cursor: String(cursor || '') }).then(function (d) {
+    startBtn.disabled = false;
+    nextBtn.disabled = false;
+    if (!d || !d.ok) {
+      out.textContent = '巡检失败：' + ((d && d.error) || '未知错误');
+      return;
+    }
+    cleanupTotalScanned += Number(d.scanned || 0);
+    cleanupTotalCleaned += Number(d.cleanedCount || 0);
+    cleanupCursor = d.nextCursor || '';
+    var lines = [
+      '本批扫描 ' + d.scanned + ' 人，清理失效话题 ' + d.cleanedCount + ' 个' + (d.errorCount ? '，探测异常 ' + d.errorCount + ' 个' : '') + '。',
+      '累计扫描 ' + cleanupTotalScanned + ' 人，累计清理 ' + cleanupTotalCleaned + ' 个。'
+    ];
+    if (d.cleaned && d.cleaned.length) {
+      lines.push('已清理：' + d.cleaned.map(function (x) { return (x.name || x.id) + '(' + x.id + ')'; }).join('、'));
+    }
+    if (d.stoppedByRateLimit) lines.push('⚠️ 触发 Telegram 限流，已暂停，请稍后继续。');
+    if (!d.hasMore) lines.push('✅ 全部巡检完成。');
+    out.textContent = lines.join(' ');
+    nextBtn.style.display = d.hasMore ? '' : 'none';
+  }).catch(function () {
+    startBtn.disabled = false;
+    nextBtn.disabled = false;
+    out.textContent = '巡检请求失败，请稍后重试。';
+  });
+}
+document.getElementById('cleanup_start').onclick = function () { runCleanupTopics(''); };
+document.getElementById('cleanup_next').onclick = function () { runCleanupTopics(cleanupCursor); };
+
+var AUDIT_ACTION = { config_set: '改配置', delete: '删除访客', pass: '发通行证', trust: '信任变更', block: '拉黑变更', close: '结单变更', cleanup_topics: '失效话题巡检', revoke_links: '吊销链接' };
 var auditCursor = null;
 function auditUrl(cursor) {
   var q = new URLSearchParams(qs.toString());
@@ -19998,9 +22128,18 @@ function validateScalarConfig(key, rawValue) {
     if (
       raw !== 'turnstile' &&
       raw !== 'quiz' &&
-      raw !== 'sequence'
+      raw !== 'sequence' &&
+      raw !== 'choice'
     ) {
       return { error: '验证方式无效' };
+    }
+
+    return { value: raw };
+  }
+
+  if (key === 'topic_close_behavior') {
+    if (raw !== 'reopen' && raw !== 'close_chat') {
+      return { error: '关闭话题联动行为无效' };
     }
 
     return { value: raw };
@@ -20064,7 +22203,8 @@ function validateScalarConfig(key, rawValue) {
     quiz_max_attempts: [1, 20, '问答锁定答错次数'],
     quiz_lock_min: [1, 1440, '问答锁定分钟'],
     notice_stay_sec: [1, 120, '回执停留秒数'],
-    userlist_page_size: [5, 100, '访客列表每页条数']
+    userlist_page_size: [5, 100, '访客列表每页条数'],
+    pending_max_msgs: [1, 10, '验证期暂存消息上限']
   };
 
   if (INT_RANGES[key]) {
@@ -20091,6 +22231,9 @@ function validateScalarConfig(key, rawValue) {
     'reaction_sync_enabled',
     'relay_fail_notice_enabled',
     'block_notice_enabled',
+    'pending_replay_enabled',
+    'media_group_merge_enabled',
+    'ignore_visitor_slash_cmd',
     'menu_btn_panel',
     'menu_btn_list',
     'menu_btn_guide',
@@ -20120,7 +22263,10 @@ function validateScalarConfig(key, rawValue) {
     filter_send_text: 300,
     filter_forward_text: 300,
     verify_card_text: 500,
-    pass_deliver_text: 500
+    pass_deliver_text: 500,
+    pending_replayed_text: 300,
+    chat_closed_text: 300,
+    chat_reopened_text: 300
   };
 
   if (TEXT_LIMITS[key]) {
@@ -20543,7 +22689,29 @@ async function handleConfigApi(request, env) {
     userlist_page_size:
       clampShow('userlist_page_size', 20, 5, 100),
     display_tz:
-      cfg('display_tz', 'Asia/Singapore')
+      cfg('display_tz', 'Asia/Singapore'),
+    pending_replay_enabled:
+      (cfg('pending_replay_enabled', 'true')) === 'true',
+    pending_max_msgs:
+      clampShow('pending_max_msgs', 5, 1, 10),
+    pending_replayed_text:
+      cfgText('pending_replayed_text'),
+    media_group_merge_enabled:
+      (cfg('media_group_merge_enabled', 'true')) === 'true',
+    topic_close_behavior:
+      cfg('topic_close_behavior', 'reopen') === 'close_chat'
+        ? 'close_chat'
+        : 'reopen',
+    chat_closed_text:
+      cfgText('chat_closed_text'),
+    chat_reopened_text:
+      cfgText('chat_reopened_text'),
+    ignore_visitor_slash_cmd:
+      (cfg('ignore_visitor_slash_cmd', 'false')) === 'true',
+    choiceQuestions:
+      parseChoiceQuestions(cfg('choice_questions', '[]')),
+    defaultChoiceCount:
+      DEFAULT_CHOICE_QUESTIONS.length
   });
 }
 
@@ -21379,6 +23547,219 @@ async function handleConfigList(request, env) {
     }
   }
 
+  if (key === 'choice_questions') {
+    if (op === 'add') {
+      const q = String(body?.q ?? '').trim();
+      const a = String(body?.a ?? '').trim();
+      const wrongRaw = Array.isArray(body?.wrong)
+        ? body.wrong.map((w) => String(w ?? '').trim())
+        : null;
+
+      if (!q || !a) {
+        return Response.json(
+          { ok: false, error: '题干和正确答案不能为空' },
+          { status: 400 }
+        );
+      }
+
+      if (q.length > LIMITS.choice_question) {
+        return Response.json(
+          {
+            ok: false,
+            error: `题干最多允许 ${LIMITS.choice_question} 个字符`
+          },
+          { status: 400 }
+        );
+      }
+
+      if (a.length > LIMITS.choice_option) {
+        return Response.json(
+          {
+            ok: false,
+            error: `答案最多允许 ${LIMITS.choice_option} 个字符`
+          },
+          { status: 400 }
+        );
+      }
+
+      if (!wrongRaw || wrongRaw.length < 2 || wrongRaw.length > 3) {
+        return Response.json(
+          { ok: false, error: '请填写 2 到 3 个干扰项' },
+          { status: 400 }
+        );
+      }
+
+      const seen = new Set([a]);
+      const wrong = [];
+
+      for (const w of wrongRaw) {
+        if (!w) {
+          return Response.json(
+            { ok: false, error: '干扰项不能为空' },
+            { status: 400 }
+          );
+        }
+
+        if (w.length > LIMITS.choice_option) {
+          return Response.json(
+            {
+              ok: false,
+              error: `每个干扰项最多允许 ${LIMITS.choice_option} 个字符`
+            },
+            { status: 400 }
+          );
+        }
+
+        if (seen.has(w)) {
+          return Response.json(
+            { ok: false, error: '干扰项不能与正确答案或彼此重复' },
+            { status: 400 }
+          );
+        }
+
+        seen.add(w);
+        wrong.push(w);
+      }
+
+      if (
+        !(await consumeListNonce({
+          op: 'add',
+          q,
+          a,
+          wrong: wrongRaw
+        }))
+      ) {
+        return listNonceInvalid();
+      }
+
+      const newQuestion = { q, a, wrong };
+
+      const cas = await casListUpdate(
+        'choice_questions',
+        parseChoiceQuestions,
+        (list, retried) => {
+          if (list.some((item) => String(item.q || '') === q)) {
+            return retried
+              ? { done: true, list }
+              : { error: '该题目已经存在' };
+          }
+
+          if (list.length >= LIMITS.choice_questions_max) {
+            return {
+              error: `选择题题库已达上限（${LIMITS.choice_questions_max} 题）`
+            };
+          }
+
+          return { list: [...list, newQuestion] };
+        },
+        env
+      );
+
+      const casErr = await finishListCas(cas);
+
+      if (casErr) {
+        return casErr;
+      }
+
+      return Response.json({
+        ok: true,
+        choiceQuestions: cas.list,
+        defaultChoiceCount: DEFAULT_CHOICE_QUESTIONS.length
+      });
+    }
+
+    if (op === 'delete') {
+      const questions = parseChoiceQuestions(
+        await getConfig('choice_questions', env, '[]')
+      );
+      const index = Number(body?.index);
+
+      if (
+        !Number.isInteger(index) ||
+        index < 0 ||
+        index >= questions.length
+      ) {
+        return Response.json(
+          { ok: false, error: '序号无效' },
+          { status: 400 }
+        );
+      }
+
+      const item = String(questions[index].q || '');
+
+      if (
+        !(await consumeListNonce({
+          op: 'delete',
+          item
+        }))
+      ) {
+        return listNonceInvalid();
+      }
+
+      const cas = await casListUpdate(
+        'choice_questions',
+        parseChoiceQuestions,
+        (list, retried) => {
+          const at = list.findIndex(
+            (entry) => String(entry.q || '') === item
+          );
+
+          if (at < 0) {
+            return retried
+              ? { done: true, list }
+              : { error: '该题目已被其他操作删除' };
+          }
+
+          const next = list.slice();
+          next.splice(at, 1);
+
+          return { list: next };
+        },
+        env
+      );
+
+      const casErr = await finishListCas(cas);
+
+      if (casErr) {
+        return casErr;
+      }
+
+      return Response.json({
+        ok: true,
+        choiceQuestions: cas.list,
+        defaultChoiceCount: DEFAULT_CHOICE_QUESTIONS.length
+      });
+    }
+
+    if (op === 'reset') {
+      if (
+        !(await consumeListNonce({
+          op: 'reset'
+        }))
+      ) {
+        return listNonceInvalid();
+      }
+
+      await setConfig('choice_questions', '[]', env);
+
+      await writeAdminAudit(
+        env,
+        adminId,
+        'config_list',
+        key,
+        'ok',
+        'reset',
+        aOpts
+      );
+
+      return Response.json({
+        ok: true,
+        choiceQuestions: [],
+        defaultChoiceCount: DEFAULT_CHOICE_QUESTIONS.length
+      });
+    }
+  }
+
   return Response.json(
     { ok: false, error: '不支持的操作' },
     { status: 400 }
@@ -21440,7 +23821,9 @@ async function handleNonceMint(request, env) {
         t === 'pause' || t === 'resume',
       config_list: (t) =>
         t === 'block_keywords' ||
-        t === 'keyword_responses'
+        t === 'keyword_responses' ||
+        t === 'choice_questions',
+      cleanup_topics: (t) => t === 'topics'
     };
 
     if (
@@ -21471,6 +23854,173 @@ async function handleNonceMint(request, env) {
   });
 
   return Response.json({ ok: true, nonce });
+}
+
+async function runTopicCleanupBatch(env, cursor = '', batchSize = 15) {
+  const limit = Math.min(20, Math.max(1, Math.trunc(Number(batchSize) || 15)));
+  const startCursor = String(cursor || '').trim();
+
+  const sql = startCursor
+    ? "SELECT user_id, topic_id, user_info_json, admin_note FROM users WHERE topic_id IS NOT NULL AND topic_id != '' AND user_id > ? ORDER BY user_id ASC LIMIT ?"
+    : "SELECT user_id, topic_id, user_info_json, admin_note FROM users WHERE topic_id IS NOT NULL AND topic_id != '' ORDER BY user_id ASC LIMIT ?";
+
+  const stmt = startCursor
+    ? env.TG_BOT_DB.prepare(sql).bind(startCursor, limit + 1)
+    : env.TG_BOT_DB.prepare(sql).bind(limit + 1);
+
+  const result = await stmt.all();
+  const fetched = result?.results || [];
+  let hasMore = fetched.length > limit;
+  const rows = hasMore ? fetched.slice(0, limit) : fetched;
+
+  let scanned = 0;
+  let errorCount = 0;
+  let stoppedByRateLimit = false;
+  let lastCursor = startCursor;
+  const cleaned = [];
+
+  for (const row of rows) {
+    const uid = String(row.user_id || '');
+    const tid = String(row.topic_id || '');
+    if (!uid || !tid) {
+      lastCursor = uid || lastCursor;
+      continue;
+    }
+
+    try {
+      await telegramApi(
+        env.BOT_TOKEN,
+        'editForumTopic',
+        {
+          chat_id: env.ADMIN_GROUP_ID,
+          message_thread_id: Number(tid)
+        }
+      );
+      scanned += 1;
+      lastCursor = uid;
+    } catch (error) {
+      const msg = String(error?.message || error);
+
+      if (
+        error?.name === 'RateLimitDeferred' ||
+        /429|too many requests|retry.?after/i.test(msg)
+      ) {
+        stoppedByRateLimit = true;
+        hasMore = true;
+        logEvent('warn', 'cleanup_topic_rate_limited', {
+          userId: uid,
+          topicId: tid
+        });
+        break;
+      }
+
+      scanned += 1;
+      lastCursor = uid;
+
+      if (isTopicInvalidError(error)) {
+        await dbUserUpdate(
+          uid,
+          {
+            topic_id: null,
+            info_card_message_id: null,
+            topic_creating: 0,
+            topic_lock_at: null
+          },
+          env,
+          { touchActivity: false }
+        );
+
+        const info = parseUserInfoForList(row);
+        cleaned.push({
+          id: uid,
+          name: info.name || '',
+          oldTopicId: tid
+        });
+        continue;
+      }
+
+      const lower = msg.toLowerCase();
+      if (
+        lower.includes('not modified') ||
+        lower.includes('topic_not_modified') ||
+        isTopicClosedError(error)
+      ) {
+        continue;
+      }
+
+      errorCount += 1;
+      logEvent('warn', 'cleanup_topic_probe_error', {
+        userId: uid,
+        topicId: tid,
+        error: msg
+      });
+    }
+  }
+
+  return {
+    scanned,
+    cleanedCount: cleaned.length,
+    errorCount,
+    cleaned,
+    nextCursor: hasMore ? lastCursor : '',
+    hasMore,
+    stoppedByRateLimit
+  };
+}
+
+async function handleCleanupTopicsApi(request, env) {
+  const parsed = await readPanelPostBody(request, env, 'panel');
+
+  if (parsed.response) {
+    return parsed.response;
+  }
+
+  const aOpts = await auditOpts(request, env, 'panel');
+  const { body, adminId } = parsed;
+  const cursor = String(body?.cursor || '');
+
+  const verdict = await consumeActionNonce(env, {
+    nonce: body?.nonce,
+    adminId,
+    scope: 'panel',
+    action: 'cleanup_topics',
+    target: 'topics',
+    params: { cursor }
+  });
+
+  if (verdict !== 'ok') {
+    await writeAdminAudit(
+      env,
+      adminId,
+      'cleanup_topics',
+      'topics',
+      'rejected',
+      `nonce_${verdict}`,
+      aOpts
+    );
+
+    return Response.json(
+      { ok: false, error: 'nonce_invalid' },
+      { status: 403 }
+    );
+  }
+
+  const res = await runTopicCleanupBatch(env, cursor, 15);
+
+  await writeAdminAudit(
+    env,
+    adminId,
+    'cleanup_topics',
+    'topics',
+    'ok',
+    `scanned=${res.scanned},cleaned=${res.cleanedCount},err=${res.errorCount}`,
+    aOpts
+  );
+
+  return Response.json({
+    ok: true,
+    ...res
+  });
 }
 
 async function handleRevokeLinks(request, env) {
@@ -21783,9 +24333,10 @@ async function handleUserListAction(request, env) {
 
     await voidUserPass(env, targetId);
 
-    // 在途顺序点击题目一并作废（与作废通行证同口径）：
-    // 重置后旧题点完不能再算数。
+    // 在途顺序点击题目与选择题、暂存消息一并作废。
     await dbConfigDelete(`seq:${targetId}`, env);
+    await dbConfigDelete(`choice:${targetId}`, env);
+    await clearPendingVisitorMessages(env, targetId);
 
     await writeAdminAudit(
       env,
@@ -21932,6 +24483,16 @@ async function handleUserListAction(request, env) {
 
     await sendVerifySuccessReceipt(env, targetId);
 
+    try {
+      await replayPendingMessages(env, targetId, null);
+    } catch (error) {
+      logEvent('warn', 'pending_replay_failed', {
+        source: 'web_trust',
+        userId: String(targetId),
+        error: String(error?.message || error)
+      });
+    }
+
     await writeAdminAudit(
       env,
       adminId,
@@ -22003,6 +24564,90 @@ async function handleUserListAction(request, env) {
       targetId,
       'ok',
       'block', aOpts
+    );
+
+    return Response.json({ ok: true });
+  }
+
+  if (action === 'close') {
+    if (body?.close !== true && body?.close !== false) {
+      await writeAdminAudit(
+        env,
+        adminId,
+        'close',
+        targetId,
+        'failed',
+        'bad_param',
+        aOpts
+      );
+
+      return Response.json(
+        { ok: false, error: '参数错误' },
+        { status: 400 }
+      );
+    }
+
+    const target = await dbUserGet(targetId, env);
+
+    if (!target) {
+      await writeAdminAudit(
+        env,
+        adminId,
+        'close',
+        targetId,
+        'failed',
+        'not_found',
+        aOpts
+      );
+
+      return Response.json(
+        { ok: false, error: '访客记录不存在' },
+        { status: 400 }
+      );
+    }
+
+    if (body.close === true && Number(target.is_blocked || 0) === 1) {
+      await writeAdminAudit(
+        env,
+        adminId,
+        'close',
+        targetId,
+        'failed',
+        'blocked',
+        aOpts
+      );
+
+      return Response.json(
+        { ok: false, error: '对方已被拉黑，请先除黑再结单' },
+        { status: 400 }
+      );
+    }
+
+    const ng = await guardNonce('close', { close: Boolean(body.close) });
+
+    if (ng) {
+      return ng;
+    }
+
+    await applyChatCloseState(
+      env,
+      targetId,
+      Boolean(body.close),
+      {
+        syncTopic: true,
+        notifyVisitor: true,
+        topicId: target.topic_id
+      }
+    );
+
+    await writeAdminAudit(
+      env,
+      adminId,
+      'close',
+      targetId,
+      'ok',
+      body.close ? 'close' : 'open',
+      aOpts
     );
 
     return Response.json({ ok: true });
@@ -22314,6 +24959,7 @@ function buildUserListPage(pageCtx = {}) {
   .b-ban { background: #5c2222; color: #f28b8b; }
   .b-dim { background: #2b3a47; color: #9db2c5; }
   .b-pass { background: #173f5f; color: #8ecdf0; }
+  .b-closed { background: #3f3356; color: #cbb8f5; }
   .ops { margin-top: 9px; display: flex; flex-wrap: wrap; gap: 8px; }
   .ops button, .cf button { height: 42px; padding: 6px 13px; border-radius: 8px; border: 0; font-size: 13.5px; white-space: nowrap; cursor: pointer; }
   .cf button { flex: 0 0 auto; }
@@ -22962,7 +25608,7 @@ function translateError(d) {
   if (d && d.error && ERROR_TEXT[d.error]) d.error = ERROR_TEXT[d.error];
   return d;
 }
-var SENSITIVE_ACT = { delete: 1, pass: 1, trust: 1, block: 1, reset: 1, note: 1 };
+var SENSITIVE_ACT = { delete: 1, pass: 1, trust: 1, block: 1, close: 1, reset: 1, note: 1 };
 function act(id, action, delTopic, note, extra) {
   var body = { u: AUTH.u, e: AUTH.e, s: AUTH.s, action: action, userId: id, deleteTopic: !!delTopic, note: note };
   if (extra) { for (var ek in extra) body[ek] = extra[ek]; }
@@ -22980,6 +25626,7 @@ function act(id, action, delTopic, note, extra) {
   if (action === 'delete') params = { deleteTopic: !!delTopic };
   if (action === 'trust') params = { trust: !!(extra && extra.trust) };
   if (action === 'block') params = { block: !!(extra && extra.block) };
+  if (action === 'close') params = { close: !!(extra && extra.close) };
   if (action === 'note') params = { note: note == null ? '' : String(note) };
   return fetch('/api/nonce', {
     method: 'POST',
@@ -23063,6 +25710,12 @@ function render() {
       bt.className = 'badge b-pass';
       bt.textContent = '🤝 已信任';
       sub2.appendChild(bt);
+    }
+    if (u.closed) {
+      var bc = document.createElement('span');
+      bc.className = 'badge b-closed';
+      bc.textContent = '🔒 已结单';
+      sub2.appendChild(bc);
     }
     var t = document.createElement('span');
     t.textContent = '最近活跃 ' + fmt(u.updated_at);
@@ -23173,6 +25826,25 @@ function render() {
       });
     };
     if (!(u.state === 'blocked' && !tOn)) ops.appendChild(tb);
+    if (u.state !== 'blocked') {
+      var clOn = !!u.closed;
+      var clb = document.createElement('button');
+      clb.className = 'ntb';
+      clb.textContent = clOn ? '🔓 重开' : '🔒 结单';
+      clb.title = '结单后暂不接收新消息并同步关闭话题；重开后恢复';
+      clb.onclick = function () {
+        clb.disabled = true;
+        act(u.id, 'close', false, undefined, { close: !clOn }).then(function (d) {
+          clb.disabled = false;
+          if (d.ok) {
+            u.closed = !clOn;
+            toast(u.closed ? '已结单并关闭对话' : '已重新开启对话');
+            render();
+          } else toast('操作失败：' + (d.error || ''));
+        });
+      };
+      ops.appendChild(clb);
+    }
     var bOn = u.state === 'blocked';
     var bb = document.createElement('button');
     bb.className = 'ntb';
@@ -24209,10 +26881,10 @@ document.getElementById('toTop').onclick = function () { uScrollTop(); };
 // 随）；横滑在二级下禁用。点 ‹
 // 回数据统计页签，并把 filt 还原为进入前的一级筛
 // 选重取，二级状态不残留。
-var L2_NAMES = { fresh: '未开始', trusted: '🤝 已信任', topic: '有话题', passes: '🎫 待用通行证' };
+var L2_NAMES = { fresh: '未开始', trusted: '🤝 已信任', closed: '🔒 已结单', topic: '有话题', passes: '🎫 待用通行证' };
 var l2Mode = null, l2PrevFilt = 'all';
 function statsGo(act) {
-  if (act === 'fresh' || act === 'trusted' || act === 'topic' || act === 'passes') { enterL2(act); return; }
+  if (act === 'fresh' || act === 'trusted' || act === 'closed' || act === 'topic' || act === 'passes') { enterL2(act); return; }
   // 一级入口在转场期先结算（第十轮审计·低5）：整
   // 页滑入统计的入场期点一级人群块时，showTab 与
   // chip.click 都会在 viewAnim 下 early-return、点
@@ -24494,6 +27166,7 @@ function loadStats() {
         stile(d.users.botBlocked, '被拉黑', null, 'botblocked'),
         stile(d.users.fresh, '未开始', null, 'fresh'),
         stile(d.users.trusted, '已信任', null, 'trusted'),
+        stile(d.users.closed, '已结单', null, 'closed'),
         stile(d.users.withTopic, '有话题', null, 'topic'),
         stile(d.users.passes, '待用通行证', null, 'passes')
       ]));
@@ -26071,6 +28744,8 @@ async function withNoStore(responsePromise) {
 
 export default {
   async fetch(request, env, ctx) {
+    setTelegramApiBase(env.API_BASE);
+
     try {
       validateEnvironment(env);
       await ensureMigration(env);
@@ -26291,6 +28966,16 @@ export default {
         requestUrl.pathname === '/api/config/revoke-links'
       ) {
         return await handleRevokeLinks(
+          request,
+          env
+        );
+      }
+
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/api/maintenance/cleanup-topics'
+      ) {
+        return await handleCleanupTopicsApi(
           request,
           env
         );
