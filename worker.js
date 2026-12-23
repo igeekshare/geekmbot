@@ -1,6 +1,6 @@
 /* =====================================================================
  * TGbot-D1 3.0.5 增强版（Fork 自 moistrr/TGbot-D1；单文件 Worker，
- * 版本号见下方 BOT_VERSION 常量。逐版变更史见仓库 README-增强版.md
+ * 版本号见下方 BOT_VERSION 常量。完整说明与部署指南见仓库 README.md
  * 与各 Release 说明，本文件头只留部署与维护必须知道的事项。）
  * =====================================================================
  * 部署要点
@@ -31,7 +31,7 @@
  *   录 90 天清理；verified_ttl_days 到期删访客行与话题映射，回来
  *   的人会新建话题；reverify_ttl_days（温和版）到期只把已验证访客
  *   改回待验证，档案、备注与话题都保留，回来重验后还在原话题。
- * 功能清单（与仓库 README-增强版 条目对应）
+ * 功能清单
  * Turnstile / 静态问答 / 顺序点击多验证方式与回退；管理员一次性通行证（网页访客列表发放，机器人私聊送达，30 分钟有效、凭 Telegram 身份确认、用后即焚，救济怎么也过不了验证的访客）；验证提示、通行证与成功回执都会记录消息 ID 并自动清理：通过验证即撤回提示与未用通行证，成功回执在访客发出首条消息时撤回（转发成功后亦有兜底清理，记账失败则回执自删不留孤儿），过期通行证在访客下次互动时清扫，状态类消息只保留最新一条；访客列表会显示待验证访客的通行证状态（已发证剩余分钟），发证动作返回到期时间并即时刷新行内徽标；第三轮三路审计修复：删人/重置/超时清理连带作废通行证、Turnstile 确认补封禁检查、删证与发证改原子条件操作、熔断到期通知与熔断回复改原子占用、验证提示加 3 分钟节流、反应镜像补访客状态检查、初始化错误不外泄细节、节流标记在验证成功/删人/超时清理时一并清掉；引用转发（含部分引用，三级降级）；
  * 反应双向同步；原地编辑同步 + 被改副本下方附「✍🏼已编辑」内联按钮标记（与普通聊天编辑一样静默、无新消息提醒，Bot API 编辑
  * 无原生标记）；拉黑 / 取消拉黑提醒（my_chat_member + 403 兜底、
@@ -16182,7 +16182,7 @@ const UPDATE_NOTIFIED_KEY = 'sys:update-notified';
 const UPDATE_FRESH_MS = 6 * 60 * 60 * 1000;
 const UPDATE_NEGATIVE_MS = 30 * 60 * 1000;
 const UPDATE_MANUAL_FLOOR_MS = 5 * 60 * 1000;
-const UPDATE_ASSET_NAME = 'TGbot-D1-3.0.5-enhanced.js';
+const UPDATE_ASSET_NAME = 'worker.js';
 
 function compareVersions(a, b) {
   const parse = (value) =>
@@ -16255,11 +16255,17 @@ function pickReleaseAsset(assets) {
   }
 
   const chosen =
+    jsAssets.find(
+      (a) =>
+        String(a.name).toLowerCase() ===
+        UPDATE_ASSET_NAME.toLowerCase()
+    ) ||
     jsAssets.find((a) =>
       String(a.name)
         .toLowerCase()
         .includes('enhanced')
-    ) || jsAssets[0];
+    ) ||
+    jsAssets[0];
 
   return {
     name: String(chosen.name),
