@@ -16176,7 +16176,7 @@ async function purgeManagedUser(
 /* -------------------------------------------------------------------------- */
 
 const BOT_VERSION = 'v1.8.0';
-const UPDATE_REPO = 'realadmin/TGbot-D1';
+const UPDATE_REPO = 'igeekshare/geekmbot';
 const UPDATE_CACHE_KEY = 'sys:latest-release';
 const UPDATE_NOTIFIED_KEY = 'sys:update-notified';
 const UPDATE_FRESH_MS = 6 * 60 * 60 * 1000;
@@ -16215,7 +16215,19 @@ async function readUpdateCache(env) {
   }
 
   try {
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+
+    // 仓库切换后旧仓库缓存自动作废，立即重新检查目标仓库。
+    if (
+      parsed?.url &&
+      !String(parsed.url).startsWith(
+        `https://github.com/${UPDATE_REPO}/`
+      )
+    ) {
+      return null;
+    }
+
+    return parsed;
   } catch (error) {
     return null;
   }
