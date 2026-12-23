@@ -9680,6 +9680,31 @@ p, li { text-wrap: pretty; }
 
 const GEEK_THEME_SYNC_SCRIPT = `<script>(function(){var r=document.documentElement;var m=window.matchMedia?window.matchMedia('(prefers-color-scheme: dark)'):null;function setT(t){if(t==='light'||t==='dark')r.setAttribute('data-theme',t);}function pick(){try{var p=new URLSearchParams(location.search).get('theme');if(p==='light'||p==='dark')return p;}catch(e){}var tg=window.Telegram&&window.Telegram.WebApp;if(tg&&(tg.colorScheme==='light'||tg.colorScheme==='dark'))return tg.colorScheme;return (m&&m.matches)?'dark':'light';}setT(pick());if(m&&m.addEventListener){m.addEventListener('change',function(){if(!new URLSearchParams(location.search).get('theme'))setT(pick());});}var tg=window.Telegram&&window.Telegram.WebApp;if(tg&&tg.onEvent){try{tg.onEvent('themeChanged',function(){setT(pick());});}catch(e){}}window.addEventListener('message',function(ev){try{if(!ev||ev.origin!==location.origin||!ev.data||ev.data.type!=='geek-theme')return;setT(ev.data.theme);}catch(e){}});})();</script>`;
 
+function buildSocialMetaTags(
+  title = 'geekmbot · 基于 Cloudflare 的 Telegram 双向聊天机器人',
+  description = '基于 Cloudflare Workers & D1 的轻量、免费、隐私可控 Telegram 双向聊天机器人'
+) {
+  const safeTitle = escapeHtml(title);
+  const safeDesc = escapeHtml(description);
+  const safeImg = escapeHtml(
+    `https://raw.githubusercontent.com/${UPDATE_REPO}/main/docs/images/social-preview.jpg`
+  );
+  return [
+    `<meta name="description" content="${safeDesc}">`,
+    `<meta property="og:type" content="website">`,
+    `<meta property="og:site_name" content="geekmbot">`,
+    `<meta property="og:title" content="${safeTitle}">`,
+    `<meta property="og:description" content="${safeDesc}">`,
+    `<meta property="og:image" content="${safeImg}">`,
+    `<meta property="og:image:width" content="1280">`,
+    `<meta property="og:image:height" content="640">`,
+    `<meta name="twitter:card" content="summary_large_image">`,
+    `<meta name="twitter:title" content="${safeTitle}">`,
+    `<meta name="twitter:description" content="${safeDesc}">`,
+    `<meta name="twitter:image" content="${safeImg}">`
+  ].join('\n');
+}
+
 // GET /app：主小程序外壳（管理员左下角「管理台」按钮
 // 及兼容已配置 BotFather Main App 的入口）。外壳本身不
 // 带任何凭据即可打开，真正的门是页面起来后把 Telegram
@@ -9698,6 +9723,7 @@ function buildAppShellPage() {
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">
 <meta name=\"color-scheme\" content=\"light dark\">
 <title>GEEK 机器人</title>
+${buildSocialMetaTags()}
 <script src=\"https://telegram.org/js/telegram-web-app.js\" onerror=\"window.__tgSdkFailed=1\"></script>
 <style>
 * { box-sizing: border-box; }
@@ -10569,6 +10595,7 @@ function renderVerifyPage(env, params) {
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>人机验证 · GEEK</title>
+${buildSocialMetaTags('人机验证 · geekmbot')}
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 ${GEEK_THEME_SYNC_SCRIPT}
 <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
@@ -10676,6 +10703,7 @@ function buildPassPage(params) {
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>验证通行证 · GEEK</title>
+${buildSocialMetaTags('验证通行证 · geekmbot')}
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 ${GEEK_THEME_SYNC_SCRIPT}
 <style>
@@ -21554,6 +21582,7 @@ function buildGuidePage(pageCtx = {}) {
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">
 <meta name=\"color-scheme\" content=\"light dark\">
 <title>新手引导 · GEEK</title>
+${buildSocialMetaTags('新手引导 · geekmbot')}
 ${GEEK_THEME_SYNC_SCRIPT}
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -21866,6 +21895,7 @@ function buildPanelPage(pageCtx = {}) {
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>网页管理台 · GEEK</title>
+${buildSocialMetaTags('网页管理台 · geekmbot')}
 ${GEEK_THEME_SYNC_SCRIPT}
 <style>
   * { box-sizing: border-box; }
@@ -25930,6 +25960,7 @@ function buildUserListPage(pageCtx = {}) {
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>访客列表 · GEEK</title>
+${buildSocialMetaTags('访客列表 · geekmbot')}
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 ${GEEK_THEME_SYNC_SCRIPT}
 <style>
