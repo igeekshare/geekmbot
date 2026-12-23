@@ -1,5 +1,9 @@
 <div align="center">
 
+<p>
+  <img src="docs/images/cover.jpg" alt="geekmbot — 基于 Cloudflare 的 Telegram 双向聊天机器人" width="100%" />
+</p>
+
 # 🤖 geekmbot
 
 **基于 Cloudflare Workers & D1 的高可用 Telegram 双向私聊机器人**
