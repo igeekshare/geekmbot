@@ -17216,6 +17216,15 @@ const SELFUPDATE_ASK_TTL_MS = 5 * 60 * 1000;
 const SELFUPDATE_PENDING_TTL_MS = 10 * 60 * 1000;
 const SELFUPDATE_MAX_CODE_BYTES = 2 * 1024 * 1024;
 const CF_API_BASE = 'https://api.cloudflare.com/client/v4';
+const CF_QUOTA_CACHE_KEY = 'sys:cf_quota_cache';
+const CF_QUOTA_CACHE_TTL_MS = 3 * 60 * 1000;
+const CF_QUOTA_REFRESH_COOLDOWN_MS = 30 * 1000;
+const CF_FREE_LIMITS = {
+  workerRequestsDaily: 100000,
+  d1RowsReadDaily: 5000000,
+  d1RowsWrittenDaily: 100000,
+  d1DbBytes: 500 * 1024 * 1024
+};
 
 function selfUpdateConfigured(env) {
   return Boolean(
@@ -17223,6 +17232,367 @@ function selfUpdateConfigured(env) {
     String(env.CF_WORKER_ID || '').trim() &&
     String(env.CF_API_TOKEN || '').trim()
   );
+}
+
+function cfQuotaConfigured(env) {
+  return Boolean(
+    String(env.CF_ACCOUNT_ID || '').trim() &&
+    String(env.CF_API_TOKEN || '').trim()
+  );
+}
+
+function quotaRemainRatio(used, limit) {
+  if (
+    !Number.isFinite(used) ||
+    !Number.isFinite(limit) ||
+    limit <= 0
+  ) {
+    return null;
+  }
+
+  const ratio = 1 - Math.max(0, used) / limit;
+
+  return Math.max(
+    0,
+    Math.min(1, Math.round(ratio * 10000) / 10000)
+  );
+}
+
+function sumGraphqlMetric(rows, field) {
+  if (!Array.isArray(rows)) return 0;
+  let total = 0;
+
+  for (const row of rows) {
+    const val = Number(row?.sum?.[field] || 0);
+
+    if (Number.isFinite(val) && val > 0) {
+      total += val;
+    }
+  }
+
+  return total;
+}
+
+async function probeD1StorageBytes(env) {
+  try {
+    const res = await env.TG_BOT_DB.prepare(
+      'SELECT 1'
+    ).run();
+    const sz = Number(res?.meta?.size_after);
+
+    return Number.isFinite(sz) && sz >= 0 ? sz : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function cfGraphql(env, query, variables) {
+  const response = await fetch(
+    CF_API_BASE + '/graphql',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.CF_API_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(15000)
+    }
+  );
+
+  let data = null;
+
+  try {
+    data = await response.json();
+  } catch (_) {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const err = new Error(
+      `Cloudflare GraphQL ${response.status}`
+    );
+    err.status = response.status;
+
+    if (response.status === 401 || response.status === 403) {
+      err.code = 'no_permission';
+    }
+
+    throw err;
+  }
+
+  if (Array.isArray(data?.errors) && data.errors.length) {
+    const first = data.errors[0];
+    const msg = String(first?.message || 'GraphQL error');
+    const code = String(first?.extensions?.code || '');
+    const err = new Error(msg);
+
+    if (
+      /auth|permission|forbidden|unauthorized|not allowed|access denied/i.test(
+        msg + ' ' + code
+      )
+    ) {
+      err.code = 'no_permission';
+    }
+
+    throw err;
+  }
+
+  return data?.data || null;
+}
+
+async function fetchCloudflareFreeQuota(
+  env,
+  forceRefresh = false
+) {
+  const nowMs = Date.now();
+  const todayUtc = new Date(nowMs)
+    .toISOString()
+    .slice(0, 10);
+
+  let cachedObj = null;
+
+  try {
+    const raw = await dbConfigGet(
+      CF_QUOTA_CACHE_KEY,
+      env
+    );
+
+    if (raw) {
+      const parsed = JSON.parse(raw);
+
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        parsed.day === todayUtc &&
+        parsed.items &&
+        Number.isFinite(parsed.ts)
+      ) {
+        cachedObj = parsed;
+      }
+    }
+  } catch (_) {
+    cachedObj = null;
+  }
+
+  if (cachedObj && cachedObj.status === 'ok') {
+    const age = nowMs - cachedObj.ts;
+
+    if (!forceRefresh && age < CF_QUOTA_CACHE_TTL_MS) {
+      return {
+        ok: true,
+        status: 'ok',
+        items: cachedObj.items,
+        updatedAt: cachedObj.ts,
+        cached: true
+      };
+    }
+
+    if (
+      forceRefresh &&
+      age < CF_QUOTA_REFRESH_COOLDOWN_MS
+    ) {
+      return {
+        ok: true,
+        status: 'ok',
+        items: cachedObj.items,
+        updatedAt: cachedObj.ts,
+        cached: true,
+        throttled: true
+      };
+    }
+  }
+
+  const d1DbBytes = await probeD1StorageBytes(env);
+  const d1Storage = quotaRemainRatio(
+    d1DbBytes,
+    CF_FREE_LIMITS.d1DbBytes
+  );
+
+  if (!cfQuotaConfigured(env)) {
+    return {
+      ok: true,
+      status: 'unconfigured',
+      items: {
+        workerRequests: null,
+        d1RowsRead: null,
+        d1RowsWritten: null,
+        d1Storage
+      },
+      updatedAt: nowMs,
+      cached: false
+    };
+  }
+
+  const accountTag = String(env.CF_ACCOUNT_ID).trim();
+  const dayStartIso = `${todayUtc}T00:00:00Z`;
+  const nowIso = new Date(nowMs)
+    .toISOString()
+    .replace(/\.\d{3}Z$/, 'Z');
+
+  const query = `query CfFreeQuota(
+    $accountTag: String!
+    $datetimeStart: Time!
+    $datetimeEnd: Time!
+    $today: Date!
+  ) {
+    viewer {
+      accounts(filter: { accountTag: $accountTag }) {
+        workersInvocationsAdaptive(
+          limit: 10000
+          filter: {
+            datetime_geq: $datetimeStart
+            datetime_leq: $datetimeEnd
+          }
+        ) {
+          sum {
+            requests
+          }
+        }
+        d1AnalyticsAdaptiveGroups(
+          limit: 10000
+          filter: {
+            date_geq: $today
+            date_leq: $today
+          }
+        ) {
+          sum {
+            rowsRead
+            rowsWritten
+          }
+        }
+      }
+    }
+  }`;
+
+  try {
+    const data = await cfGraphql(env, query, {
+      accountTag,
+      datetimeStart: dayStartIso,
+      datetimeEnd: nowIso,
+      today: todayUtc
+    });
+
+    const accounts = data?.viewer?.accounts;
+
+    if (!Array.isArray(accounts) || !accounts.length) {
+      return {
+        ok: true,
+        status: 'no_permission',
+        items: {
+          workerRequests: null,
+          d1RowsRead: null,
+          d1RowsWritten: null,
+          d1Storage
+        },
+        updatedAt: nowMs,
+        cached: false
+      };
+    }
+
+    const acct = accounts[0] || {};
+    const workerReqs = sumGraphqlMetric(
+      acct.workersInvocationsAdaptive,
+      'requests'
+    );
+    const d1Read = sumGraphqlMetric(
+      acct.d1AnalyticsAdaptiveGroups,
+      'rowsRead'
+    );
+    const d1Write = sumGraphqlMetric(
+      acct.d1AnalyticsAdaptiveGroups,
+      'rowsWritten'
+    );
+
+    const items = {
+      workerRequests: quotaRemainRatio(
+        workerReqs,
+        CF_FREE_LIMITS.workerRequestsDaily
+      ),
+      d1RowsRead: quotaRemainRatio(
+        d1Read,
+        CF_FREE_LIMITS.d1RowsReadDaily
+      ),
+      d1RowsWritten: quotaRemainRatio(
+        d1Write,
+        CF_FREE_LIMITS.d1RowsWrittenDaily
+      ),
+      d1Storage
+    };
+
+    try {
+      await dbConfigPut(
+        CF_QUOTA_CACHE_KEY,
+        JSON.stringify({
+          ts: nowMs,
+          day: todayUtc,
+          status: 'ok',
+          items
+        }),
+        env
+      );
+    } catch (_) {
+      // 缓存写失败不影响当次返回
+    }
+
+    return {
+      ok: true,
+      status: 'ok',
+      items,
+      updatedAt: nowMs,
+      cached: false
+    };
+  } catch (err) {
+    if (err?.code === 'no_permission') {
+      return {
+        ok: true,
+        status: 'no_permission',
+        items: {
+          workerRequests: null,
+          d1RowsRead: null,
+          d1RowsWritten: null,
+          d1Storage
+        },
+        updatedAt: nowMs,
+        cached: false
+      };
+    }
+
+    logEvent('warn', 'cf_quota_fetch_failed', {
+      status: err?.status || null,
+      reason: String(err?.message || 'unknown').slice(0, 120)
+    });
+
+    if (cachedObj && cachedObj.status === 'ok') {
+      return {
+        ok: true,
+        status: 'ok',
+        items: {
+          ...cachedObj.items,
+          d1Storage:
+            d1Storage !== null
+              ? d1Storage
+              : cachedObj.items.d1Storage
+        },
+        updatedAt: cachedObj.ts,
+        cached: true,
+        stale: true
+      };
+    }
+
+    return {
+      ok: true,
+      status: 'error',
+      items: {
+        workerRequests: null,
+        d1RowsRead: null,
+        d1RowsWritten: null,
+        d1Storage
+      },
+      updatedAt: nowMs,
+      cached: false
+    };
+  }
 }
 
 async function cfApi(env, method, path, body) {
@@ -20825,6 +21195,7 @@ async function handleStatsApi(request, env) {
 
   return Response.json({
     ok: true,
+    isPrimary: isPrimaryAdmin(adminId, env),
     users: {
       total,
       verified,
@@ -20854,6 +21225,30 @@ async function handleStatsApi(request, env) {
       out: { d1: out1, d7: out7, d30: out30 }
     }
   });
+}
+
+async function handleCfQuotaApi(request, env) {
+  const adminId =
+    await panelQueryAdminId(request, env);
+
+  if (!adminId) {
+    return Response.json(
+      { ok: false, error: 'unauthorized' },
+      { status: 403 }
+    );
+  }
+
+  if (!isPrimaryAdmin(adminId, env)) {
+    return Response.json({ ok: true, hidden: true });
+  }
+
+  const url = new URL(request.url);
+  const forceRefresh =
+    url.searchParams.get('refresh') === '1';
+
+  return Response.json(
+    await fetchCloudflareFreeQuota(env, forceRefresh)
+  );
 }
 
 async function buildPanelUrl(origin, adminId, env) {
@@ -21076,7 +21471,7 @@ ${GEEK_THEME_SYNC_SCRIPT}
       <li>主菜单顶部、标题下面有一行当前版本号；有新版本时，那一行会变成可以点开的链接，机器人也会私聊通知主管理员一次（只通知一次，不刷屏）。</li>
       <li>想手动确认时，点主菜单的「🔄 检查更新」；查太勤会被限速（5 分钟最多查一次），这是故意的，防止白白消耗额度。检查走的是仓库网页通道，不再依赖容易被限流的接口；万一检查失败，卡上会把失败原因一并写明，不会只剩一句失败。</li>
       <li><b class=\"k\">一键自更新（可选）：</b>启用后，检查更新卡上会多一行「自更新：就绪」；发现新版时还会多一颗「🆙 一键更新到 vX.Y.Z」按钮——点它、再确认一次，机器人就自己把新版拉下来换上，换上后卡片会先显示「已切换，确认中」，确认通常当场完成、卡片随即变成更新完成；万一没完成，给机器人发任意一条消息或打开「检查更新」即可完成确认，不会卡住；当场没确认完时，机器人还会另发一条消息，讲明最晚要在什么时间前确认、逾期仍未确认就判定本次更新失败；确认没通过会自动换回上一版，卡上的「↩️ 回滚到上一版」也能随时手动退回。全程在手机上点两下就行，不用开电脑。没启用时卡上只显示「自更新：未配置」，其他功能完全不受影响。</li>
-      <li><b class=\"k\">怎么启用一键自更新：</b>给这个 Worker 加三个绑定（Cloudflare 控制台 → 这个 Worker → 设置 → 变量和机密）：两个普通变量 CF_ACCOUNT_ID（你的 Cloudflare 账号 ID，控制台首页或任意域名的概览页就能看到）和 CF_WORKER_ID（这个 Worker 的 ID，用下面这枚令牌查一次账号下的 Worker 列表，就能看到每个 Worker 的名字与 ID）；再加一个机密 CF_API_TOKEN，值是你在 Cloudflare「我的个人资料 → API 令牌」里新建的一枚令牌——用「编辑 Cloudflare Workers」模板、账户范围只选你自己这一个账号。三项都配齐后，打开检查更新卡看到「自更新：就绪」就是启用成功；若显示「自更新：令牌不可用」，多半是令牌填错或权限不够，回去核对令牌。</li>
+      <li><b class=\"k\">怎么启用一键自更新：</b>给这个 Worker 加三个绑定（Cloudflare 控制台 → 这个 Worker → 设置 → 变量和机密）：两个普通变量 CF_ACCOUNT_ID（你的 Cloudflare 账号 ID，控制台首页或任意域名的概览页就能看到）和 CF_WORKER_ID（这个 Worker 的 ID，用下面这枚令牌查一次账号下的 Worker 列表，就能看到每个 Worker 的名字与 ID）；再加一个机密 CF_API_TOKEN，值是你在 Cloudflare「我的个人资料 → API 令牌」里新建的一枚令牌——用「编辑 Cloudflare Workers」模板、账户范围只选你自己这一个账号（如需同时在「数据统计」页查看 Cloudflare 免费额度剩余进度条，再追加一条「Account Analytics → Read」权限）。三项都配齐后，打开检查更新卡看到「自更新：就绪」就是启用成功；若显示「自更新：令牌不可用」，多半是令牌填错或权限不够，回去核对令牌。</li>
       <li>升级不丢东西：访客、配置、备注都存在数据库里，按项目仓库里的部署教程、换上新版文件重新部署即可。</li>
     </ul>
   </section>
@@ -25381,6 +25776,32 @@ ${GEEK_THEME_SYNC_SCRIPT}
   .sv { font-family: var(--gk-mono); font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; color: var(--gk-text); letter-spacing: -.02em; }
   .sl { color: var(--gk-text-2); font-size: 12px; font-weight: 500; margin-top: 2px; }
   .snote { color: var(--gk-text-3); font-size: 11.5px; margin-top: 12px; line-height: 1.6; }
+  .cfqhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 16px 0 7px; }
+  .cfqhead .sgroup { margin: 0; }
+  .cfqref { background: var(--gk-surface); border: 1px solid var(--gk-border); color: var(--gk-text-2); border-radius: 999px; font-size: 11.5px; font-weight: 600; padding: 3px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; transition: border-color .15s ease, color .15s ease, opacity .15s ease; }
+  .cfqref:active { transform: scale(.96); border-color: var(--gk-brand-border); color: var(--gk-brand-text); }
+  .cfqref:disabled { opacity: .55; cursor: default; }
+  .cfqcard { background: var(--gk-surface); border: 1px solid var(--gk-border); border-radius: 14px; padding: 13px 14px; box-shadow: var(--gk-card-shadow); display: flex; flex-direction: column; gap: 11px; }
+  .cfqrow { display: flex; flex-direction: column; gap: 6px; }
+  .cfqtop { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .cfqlbl { color: var(--gk-text); font-size: 12.5px; font-weight: 600; }
+  .cfqst { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; border: 1px solid transparent; line-height: 1.45; }
+  .cfqst.ok { background: var(--gk-ok-bg); border-color: var(--gk-ok-border); color: var(--gk-ok-text); }
+  .cfqst.warn { background: var(--gk-warn-bg); border-color: var(--gk-warn-border); color: var(--gk-warn-text); }
+  .cfqst.low { background: var(--gk-danger-bg); border-color: var(--gk-danger-border); color: var(--gk-danger-text); }
+  .cfqst.na { background: var(--gk-dim-bg); border-color: var(--gk-dim-border); color: var(--gk-dim-text); }
+  .cfqtrack { width: 100%; height: 8px; border-radius: 999px; background: var(--gk-surface-2); border: 1px solid var(--gk-border); overflow: hidden; box-sizing: border-box; }
+  .cfqbar { height: 100%; border-radius: 999px; width: 0; transition: width .36s ease; }
+  .cfqbar.ok { background: linear-gradient(90deg, #059669, #10b981); }
+  .cfqbar.warn { background: linear-gradient(90deg, #d97706, #f59e0b); }
+  .cfqbar.low { background: linear-gradient(90deg, var(--gk-brand-2), var(--gk-brand)); }
+  .cfqbar.na { width: 0; }
+  .cfqhint { font-size: 11.5px; line-height: 1.55; padding: 8px 10px; border-radius: 10px; background: var(--gk-warn-bg); border: 1px solid var(--gk-warn-border); color: var(--gk-warn-text); }
+  .cfqfoot { color: var(--gk-text-3); font-size: 11px; line-height: 1.5; margin-top: -1px; }
+  @media (forced-colors: active) {
+    .cfqcard { border: 1px solid CanvasText; box-shadow: none; }
+    .cfqbar { background: Highlight; }
+  }
   .sloading { color: var(--gk-text-2); font-size: 13px; padding: 8px 0; }
   .loadingbox { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 40vh; gap: 12px; }
   .spinner { width: 30px; height: 30px; border-radius: 50%; border: 3px solid var(--gk-border-strong); border-top-color: var(--gk-brand); animation: spinRot .75s linear infinite; }
@@ -25435,6 +25856,7 @@ ${GEEK_THEME_SYNC_SCRIPT}
   <section id="paneStats" style="display:none">
     <div class="stitle"><span class="gk-dot" aria-hidden="true"></span>📊 数据统计</div>
     <div id="sgrid"><div class="loadingbox"><div class="spinner"></div><div class="loadingtxt">加载中…</div></div></div>
+    <div id="cfqbox" style="display:none"></div>
     <div class="snote">消息量按同步映射记录统计（仅保留最近 90 天）；新增与活跃为滚动窗口（过去 24 小时 / 7 天 / 30 天）。</div>
   </section>
 </main>
@@ -27535,8 +27957,163 @@ function loadStats() {
         stile(d.messages.in.d7 + ' / ' + d.messages.out.d7, '过去 7 天'),
         stile(d.messages.in.d30 + ' / ' + d.messages.out.d30, '过去 30 天')
       ]));
+      if (d.isPrimary) {
+        loadCfQuota(false);
+      } else {
+        var cqb = document.getElementById('cfqbox');
+        if (cqb) { cqb.style.display = 'none'; cqb.textContent = ''; }
+      }
     })
     .catch(statsFail);
+}
+
+var cfqLoaded = false;
+var cfqBusy = false;
+var cfqLastData = null;
+var CFQ_META = [
+  { key: 'workerRequests', label: 'Workers 今日请求' },
+  { key: 'd1RowsRead', label: 'D1 今日读取' },
+  { key: 'd1RowsWritten', label: 'D1 今日写入' },
+  { key: 'd1Storage', label: 'D1 数据库容量' }
+];
+
+function cfqState(ratio) {
+  if (ratio === null || ratio === undefined || isNaN(ratio)) {
+    return { cls: 'na', text: '未获取' };
+  }
+  if (ratio <= 0) return { cls: 'low', text: '已耗尽' };
+  if (ratio <= 0.15) return { cls: 'low', text: '偏紧' };
+  if (ratio <= 0.4) return { cls: 'warn', text: '适中' };
+  return { cls: 'ok', text: '充裕' };
+}
+
+function renderCfQuota(d, loading) {
+  var box = document.getElementById('cfqbox');
+  if (!box) return;
+  if (d && d.hidden) {
+    box.style.display = 'none';
+    box.textContent = '';
+    return;
+  }
+  box.style.display = '';
+  box.textContent = '';
+
+  var head = document.createElement('div');
+  head.className = 'cfqhead';
+  var title = document.createElement('div');
+  title.className = 'sgroup';
+  title.textContent = 'Cloudflare 免费额度（剩余）';
+  head.appendChild(title);
+
+  var refBtn = document.createElement('button');
+  refBtn.type = 'button';
+  refBtn.className = 'cfqref';
+  refBtn.disabled = Boolean(loading);
+  refBtn.textContent = loading ? '刷新中…' : '↻ 刷新';
+  refBtn.onclick = function () { loadCfQuota(true); };
+  head.appendChild(refBtn);
+  box.appendChild(head);
+
+  var card = document.createElement('div');
+  card.className = 'cfqcard';
+  var items = (d && d.items) || {};
+
+  CFQ_META.forEach(function (meta) {
+    var hasVal = Boolean(d) && typeof items[meta.key] === 'number';
+    var ratio = hasVal ? Math.max(0, Math.min(1, items[meta.key])) : null;
+    var st = (!d && loading) ? { cls: 'na', text: '读取中' } : cfqState(ratio);
+
+    var row = document.createElement('div');
+    row.className = 'cfqrow';
+
+    var top = document.createElement('div');
+    top.className = 'cfqtop';
+    var lbl = document.createElement('span');
+    lbl.className = 'cfqlbl';
+    lbl.textContent = meta.label;
+    var badge = document.createElement('span');
+    badge.className = 'cfqst ' + st.cls;
+    badge.textContent = st.text;
+    top.appendChild(lbl);
+    top.appendChild(badge);
+    row.appendChild(top);
+
+    var track = document.createElement('div');
+    track.className = 'cfqtrack';
+    track.setAttribute('role', 'progressbar');
+    track.setAttribute('aria-label', meta.label + '剩余额度');
+    track.setAttribute('aria-valuemin', '0');
+    track.setAttribute('aria-valuemax', '100');
+    if (ratio !== null) {
+      track.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+    }
+
+    var bar = document.createElement('div');
+    bar.className = 'cfqbar ' + st.cls;
+    if (ratio !== null && ratio > 0) {
+      bar.style.width = Math.max(2, Math.round(ratio * 1000) / 10) + '%';
+    } else {
+      bar.style.width = '0%';
+    }
+    track.appendChild(bar);
+    row.appendChild(track);
+    card.appendChild(row);
+  });
+
+  if (d && d.status && d.status !== 'ok') {
+    var hint = document.createElement('div');
+    hint.className = 'cfqhint';
+    if (d.status === 'no_permission') {
+      hint.textContent = '现有 CF_API_TOKEN 缺少分析读取权限：请在 Cloudflare 为该令牌追加「Account Analytics → Read」权限后点右上角刷新。';
+    } else if (d.status === 'unconfigured') {
+      hint.textContent = '未配置 CF_ACCOUNT_ID / CF_API_TOKEN，当前仅展示本机 D1 数据库容量。';
+    } else {
+      hint.textContent = 'Cloudflare 分析接口暂时不可达，请稍后点右上角刷新重试。';
+    }
+    card.appendChild(hint);
+  }
+
+  var foot = document.createElement('div');
+  foot.className = 'cfqfoot';
+  foot.textContent = '进度条长度表示剩余免费额度 · 每日额度于北京时间 08:00 重置' + (d && d.stale ? '（暂显示最近缓存）' : '');
+  card.appendChild(foot);
+
+  box.appendChild(card);
+}
+
+function loadCfQuota(force) {
+  if (cfqBusy) return;
+  if (cfqLoaded && !force) return;
+  cfqBusy = true;
+  if (!cfqLoaded) {
+    renderCfQuota(null, true);
+  } else {
+    renderCfQuota(cfqLastData, true);
+  }
+  var qstr = qs.toString() + (force ? '&refresh=1' : '');
+  fetch('/api/cf-quota?' + qstr)
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      cfqBusy = false;
+      if (!d || !d.ok) {
+        if (!cfqLoaded) renderCfQuota({ status: 'error', items: {} }, false);
+        else renderCfQuota(cfqLastData, false);
+        if (force) toast('刷新失败，请稍后重试');
+        return;
+      }
+      cfqLoaded = true;
+      cfqLastData = d;
+      renderCfQuota(d, false);
+      if (force) {
+        toast(d.throttled ? '刚刷新过，请稍后再试' : '已更新额度状态');
+      }
+    })
+    .catch(function () {
+      cfqBusy = false;
+      if (!cfqLoaded) renderCfQuota({ status: 'error', items: {} }, false);
+      else renderCfQuota(cfqLastData, false);
+      if (force) toast('刷新失败，请稍后重试');
+    });
 }
 
 loadUsers();
@@ -29208,6 +29785,13 @@ export default {
         requestUrl.pathname === '/api/stats'
       ) {
         return await withNoStore(handleStatsApi(request, env));
+      }
+
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/api/cf-quota'
+      ) {
+        return await withNoStore(handleCfQuotaApi(request, env));
       }
 
       if (
