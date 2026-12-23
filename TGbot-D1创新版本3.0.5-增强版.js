@@ -96,13 +96,13 @@ const DEFAULTS = {
   pause_warn_text:
     '编辑或贴反应转发失败，请稍后再试',
   block_notice_text:
-    '🚫 对方已将机器人拉黑，后续消息将无法送达。',
+    '🚫 对方已拉黑机器人，后续消息将无法送达。',
   unblock_notice_text:
-    '✅ 对方已解除对机器人的拉黑，可以继续正常收发消息。',
+    '✅ 对方已解除拉黑，可以继续正常收发消息。',
   visitor_blocked_text:
-    '⚠️ 您已被管理员封禁，无法继续发送消息。',
+    '⚠️ 您已被管理员拉黑，无法继续发送消息。',
   visitor_unblocked_text:
-    '✅ 管理员已解除对您的封禁，现在可以继续发送消息。',
+    '✅ 管理员已为您除黑，现在可以继续发送消息。',
   keyword_hit_text:
     '⚠️ 您的消息触发了关键词过滤器 ' +
     '({count}/{threshold} 次)，消息已丢弃。',
@@ -226,11 +226,11 @@ async function ensureBotCommands(env) {
   const topicCommands = [
     {
       command: 'ban',
-      description: '封禁当前话题访客'
+      description: '拉黑当前话题访客'
     },
     {
       command: 'unban',
-      description: '解除当前话题访客封禁'
+      description: '为当前话题访客除黑'
     },
     {
       command: 'delete',
@@ -242,7 +242,7 @@ async function ensureBotCommands(env) {
     },
     {
       command: 'terminate',
-      description: '删除当前访客话题'
+      description: '彻底删除当前访客（话题、私聊副本与档案）'
     },
     {
       command: 'card',
@@ -3181,8 +3181,8 @@ function getInfoCardButtons(
     [
       {
         text: isBlocked
-          ? '✅ 解除屏蔽'
-          : '🚫 屏蔽访客',
+          ? '✅ 除黑访客'
+          : '🚫 拉黑访客',
         callback_data:
           `${isBlocked ? 'unblock' : 'block'}:` +
           `${userId}`
@@ -3202,16 +3202,21 @@ function getInfoCardButtons(
   // （写入时两标记同动，见 trust 回调与列表 trust 动作）。
   const trustOn = isTrusted || isExempt;
 
-  rows.push([
-    {
-      text: trustOn
-        ? '↩️ 取消信任'
-        : '🤝 设为信任',
-      callback_data:
-        `${trustOn ? 'untrust' : 'trust'}:` +
-        `${userId}`
-    }
-  ]);
+  // 封禁中且未信任：设为信任会被回调拒绝（须先解封），
+  // 不渲染这一行免得留一颗点了必报错的按钮；已信任者
+  // 的「取消信任」在封禁中照常可执行，保留。
+  if (trustOn || !isBlocked) {
+    rows.push([
+      {
+        text: trustOn
+          ? '↩️ 取消信任'
+          : '🤝 设为信任',
+        callback_data:
+          `${trustOn ? 'untrust' : 'trust'}:` +
+          `${userId}`
+      }
+    ]);
+  }
 
   const profileUrl =
     getProfileUrl(usernameRaw);
@@ -7722,6 +7727,781 @@ async function telegramInitDataUserId(initDataRaw, botToken) {
   }
 }
 
+// initData 验签（带失败原因版，供 /api/app-auth）：与
+// telegramInitDataUserId 同一官方算法、同一新鲜窗
+// （auth_date 1 小时内、另留 300 秒时钟偏差）——主小
+// 程序打开瞬间即回传验证，窗口足够。失败拆三类：
+// bad_data（缺 hash / 结构坏 / 无 user）、bad_hash
+// （签名对不上，含篡改）、expired（auth_date 太旧或
+// 超前）。是否主管理员由调用方再判（not_admin）。
+async function validateTelegramInitData(initDataRaw, botToken) {
+  try {
+    const params = new URLSearchParams(
+      String(initDataRaw || '')
+    );
+    const hash = params.get('hash');
+
+    if (!hash) {
+      return { error: 'bad_data' };
+    }
+
+    params.delete('hash');
+
+    const pairs = [];
+
+    for (const [k, v] of params.entries()) {
+      pairs.push(`${k}=${v}`);
+    }
+
+    pairs.sort();
+
+    if (!pairs.length) {
+      return { error: 'bad_data' };
+    }
+
+    const enc = new TextEncoder();
+
+    const webAppKey = await crypto.subtle.importKey(
+      'raw',
+      enc.encode('WebAppData'),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+
+    const secret = await crypto.subtle.sign(
+      'HMAC',
+      webAppKey,
+      enc.encode(String(botToken || ''))
+    );
+
+    const secretKey = await crypto.subtle.importKey(
+      'raw',
+      secret,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+
+    const sig = await crypto.subtle.sign(
+      'HMAC',
+      secretKey,
+      enc.encode(pairs.join('\n'))
+    );
+
+    const hex = [...new Uint8Array(sig)]
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+
+    if (!timingSafeEqualString(hex, hash)) {
+      return { error: 'bad_hash' };
+    }
+
+    const authDate = Number(params.get('auth_date') || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (
+      !authDate ||
+      authDate > nowSec + 300 ||
+      nowSec - authDate > 3600
+    ) {
+      return { error: 'expired' };
+    }
+
+    const user = JSON.parse(params.get('user') || 'null');
+
+    if (!user || user.id == null) {
+      return { error: 'bad_data' };
+    }
+
+    return { userId: String(user.id) };
+  } catch {
+    return { error: 'bad_data' };
+  }
+}
+
+// /api/app-auth 粗粒度尝试限流：按来源 IP 的 SHA-256
+// 摘要分桶的模块级计数（单 isolate 内有效、随 isolate
+// 回收清零）。刻意不落 D1：未鉴权尝试若每次都读写数
+// 据库，限流本身就成了写放大入口（第十一轮审计低
+// 7）。窗口 10 分钟、每来源至多 60 次——正常打开小
+// 程序只验签一次，余量远高于弱网重发所需。
+const APP_AUTH_RATE_WINDOW_MS = 10 * 60 * 1000;
+const APP_AUTH_RATE_MAX_ATTEMPTS = 60;
+const appAuthAttemptBuckets = new Map();
+
+async function appAuthRateLimited(request) {
+  const ip =
+    request.headers.get('CF-Connecting-IP') || '';
+
+  if (!ip) {
+    return false;
+  }
+
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(ip)
+  );
+
+  const key = [...new Uint8Array(digest)]
+    .slice(0, 8)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  const now = Date.now();
+
+  let bucket = appAuthAttemptBuckets.get(key);
+
+  if (
+    !bucket ||
+    now - bucket.start >= APP_AUTH_RATE_WINDOW_MS
+  ) {
+    bucket = { start: now, count: 0 };
+    appAuthAttemptBuckets.set(key, bucket);
+  }
+
+  bucket.count += 1;
+
+  if (appAuthAttemptBuckets.size > 512) {
+    for (const [k, v] of appAuthAttemptBuckets) {
+      if (now - v.start >= APP_AUTH_RATE_WINDOW_MS) {
+        appAuthAttemptBuckets.delete(k);
+      }
+    }
+  }
+
+  return bucket.count > APP_AUTH_RATE_MAX_ATTEMPTS;
+}
+
+function appAuthFailedResponse() {
+  return Response.json(
+    { ok: false, error: 'auth_failed' },
+    { status: 403 }
+  );
+}
+
+// POST /api/app-auth：主小程序唯一的登录入口。只认
+// Telegram initData 验签——没有任何查询参数、备用口
+// 令或链接签名旁路；验签通过且为主管理员（与管理台
+// 同口径，协管员与访客一律拒）才签发 6 小时会话凭据。
+async function handleAppAuth(request, env) {
+  // 与同文件其余网页 POST 同口径的请求体上限（低
+  // 7）：先过体积再读体，不让超大 JSON 白吃解析。
+  if (
+    Number(
+      request.headers.get('content-length') || 0
+    ) > 16384
+  ) {
+    return Response.json(
+      { ok: false, error: 'too large' },
+      { status: 413 }
+    );
+  }
+
+  if (await appAuthRateLimited(request)) {
+    return Response.json(
+      { ok: false, error: 'auth_failed' },
+      { status: 429 }
+    );
+  }
+
+  let body;
+
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json(
+      { ok: false, error: 'bad json' },
+      { status: 400 }
+    );
+  }
+
+  const initData = String(body?.initData || '');
+
+  // 验签四路结论（数据坏 / 签名假 / 已过期 / 非管理
+  // 员）对外一律同一状态码与同一文案，不给未鉴权者
+  // 区分 initData 真伪、新鲜度与管理员资格的预言机
+  // （低 8）；具体原因只记服务端日志。
+  if (!initData) {
+    console.warn('小程序验签失败：bad_data（缺 initData）');
+
+    return appAuthFailedResponse();
+  }
+
+  const verdict = await validateTelegramInitData(
+    initData,
+    env.BOT_TOKEN
+  );
+
+  if (verdict.error) {
+    console.warn('小程序验签失败：', verdict.error);
+
+    return appAuthFailedResponse();
+  }
+
+  if (!isPrimaryAdmin(verdict.userId, env)) {
+    console.warn('小程序验签失败：not_admin');
+
+    return appAuthFailedResponse();
+  }
+
+  const session = await mintAppSession(verdict.userId, env);
+
+  // exp 与 e 同值（会话到期毫秒），供外壳按到期时
+  // 刻排续期定时器与到期看门狗（第十一轮修复批 B
+  // 中 1）。
+  return Response.json({ ok: true, ...session, exp: session.e });
+}
+
+// GET /app：主小程序外壳（BotFather 里填的地址就是
+// 它）。外壳本身不带任何凭据即可打开，真正的门是页
+// 面起来后把 Telegram initData 回传 /api/app-auth 验
+// 签换会话凭据；没有 initData（普通浏览器直开）只显
+// 示「请在 Telegram 中打开」提示。三页以 iframe 承
+// 载、凭据走查询串——与签名链接打开三页时完全一致
+// 的传参方式，页面脚本零感知。内嵌脚本刻意不用任何
+// 反斜杠转义序列（外层是模板字面量，转义会被煮熟）。
+function buildAppShellPage() {
+  return `<!doctype html>
+<html lang=\"zh-CN\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>机器人管理</title>
+<script src=\"https://telegram.org/js/telegram-web-app.js\" onerror=\"window.__tgSdkFailed=1\"></script>
+<style>
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; height: 100%; background: #0f141a; }
+body { display: flex; flex-direction: column; font-family: sans-serif; color: #e8eef4; }
+#apptabs { display: flex; gap: 8px; padding: 10px 12px; background: #17212b; }
+#apptabs button { flex: 1 1 0; height: 40px; border: 0; border-radius: 8px; background: #232f3d; color: #aebccb; font-size: 15px; cursor: pointer; }
+#apptabs button.on { background: #2b5278; color: #fff; }
+#appmsg { padding: 26px 20px; font-size: 15px; line-height: 1.7; color: #aebccb; text-align: center; }
+#appframe { flex: 1 1 auto; width: 100%; border: 0; display: none; background: #0f141a; opacity: 1; transition: opacity .28s ease; }
+#appbar { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: #6e2a2a; color: #ffd9d9; font-size: 14px; line-height: 1.5; }
+#appbar[hidden] { display: none; }
+#appbar span { flex: 1 1 auto; }
+#appbar button { flex: 0 0 auto; height: 32px; padding: 0 14px; border: 0; border-radius: 8px; background: #2b5278; color: #fff; font-size: 14px; cursor: pointer; }
+#appretry { padding: 26px 20px; font-size: 15px; line-height: 1.7; color: #aebccb; text-align: center; }
+#appretry[hidden] { display: none; }
+#appretry button { margin-top: 14px; height: 40px; padding: 0 22px; border: 0; border-radius: 8px; background: #2b5278; color: #fff; font-size: 15px; cursor: pointer; }
+#appconfirm { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: #57451a; color: #ffe9b0; font-size: 14px; line-height: 1.5; }
+#appconfirm[hidden] { display: none; }
+#appconfirm span { flex: 1 1 auto; }
+#appconfirm button { flex: 0 0 auto; height: 32px; padding: 0 14px; border: 0; border-radius: 8px; background: #2b5278; color: #fff; font-size: 14px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id=\"apptabs\">
+<button type=\"button\" data-tab=\"/users\">访客列表</button>
+<button type=\"button\" data-tab=\"/panel\">管理台</button>
+<button type=\"button\" data-tab=\"/guide\">新手引导</button>
+</div>
+<div id=\"appmsg\">正在验证身份…</div>
+<div id=\"appbar\" hidden><span id=\"appbartext\"></span><button type=\"button\" id=\"appbarbtn\">重试</button></div>
+<div id=\"appretry\" hidden><div id=\"appretrytext\"></div><button type=\"button\" id=\"appretrybtn\">重试</button></div>
+<div id=\"appconfirm\" hidden><span id=\"appconfirmtext\"></span><button type=\"button\" id=\"appconfirmgo\">切换</button><button type=\"button\" id=\"appconfirmstay\">留下</button></div>
+<iframe id=\"appframe\" title=\"app\"></iframe>
+<script>
+var creds = null;
+var credsExp = 0;
+var curTab = '/users';
+var bootState = 'boot';
+var msgEl = document.getElementById('appmsg');
+var frame = document.getElementById('appframe');
+var barEl = document.getElementById('appbar');
+var barTextEl = document.getElementById('appbartext');
+var barBtn = document.getElementById('appbarbtn');
+var retryEl = document.getElementById('appretry');
+var retryTextEl = document.getElementById('appretrytext');
+var retryBtn = document.getElementById('appretrybtn');
+var tabsEl = document.getElementById('apptabs');
+var confirmEl = document.getElementById('appconfirm');
+var confirmTextEl = document.getElementById('appconfirmtext');
+var confirmGoBtn = document.getElementById('appconfirmgo');
+var confirmStayBtn = document.getElementById('appconfirmstay');
+var tabBtns = document.querySelectorAll('#apptabs button');
+var ERR_TEXT = {
+  bad_data: '没能读到 Telegram 传来的身份信息，请关掉小程序后重新打开。',
+  bad_hash: '身份校验没通过，请关掉小程序后重新打开。',
+  expired: '这次打开已经过期，请关掉小程序后重新打开。',
+  not_admin: '只有主管理员能打开这个小程序。',
+  auth_failed: '身份验证失败，请关掉小程序后重新打开。',
+  'bad json': '请求格式错误，请关掉小程序后重新打开。'
+};
+// 页签切换平滑过渡（-v163b6）：切换仍是换 src 重
+// 载（加载语义不变，与此前一致），只给呈现加淡入
+// 淡出：点页签先把 frame 透明度降到 0（frame 与页
+// 面底色同为深色，不闪白），新页 load 后经 CSS 过
+// 渡（opacity .28s）在原地淡入。连点页签以序号守
+// 卫：只有最后一次切换的 load 或兜底计时能淡入，
+// 迟到的 load 不会把旧页闪回来；showMsg 同样作废
+// 在途切换。第十一轮修复批 B（低 12）：1600ms 兜
+// 底不再无条件淡入——load 到了先同源检视 iframe
+// 文档，正常页才淡入；命中会话失效/服务不可用文
+// 案的错误页不装正常（见 inspectFrame）；超时未
+// 到的只亮「加载较慢」错误条，等真 load 再检视。
+var frameSeq = 0, frameTimer = 0;
+var refreshTimer = 0, expireTimer = 0;
+var authSeq = 0;
+function frameShow(seq) {
+  if (seq !== frameSeq) return;
+  if (frameTimer) { clearTimeout(frameTimer); frameTimer = 0; }
+  frame.style.opacity = '1';
+}
+function hideBar() { barEl.hidden = true; }
+// 未保存草稿守卫（第十一轮修复批 C，中 5）：切页签
+// 前同源询问当前 iframe 页面的 __hasUnsavedDraft
+// （三页各自暴露同名口径，见各页脚本），脏时先弹
+// 确认条让用户决定，不再无条件重载把草稿冲掉。
+var pendingTabPath = null;
+function frameDirty() {
+  try {
+    var w = frame.contentWindow;
+    return !!(w && typeof w.__hasUnsavedDraft === 'function' && w.__hasUnsavedDraft());
+  } catch (e) { return false; }
+}
+function hideConfirm() { confirmEl.hidden = true; pendingTabPath = null; }
+function showConfirm(path) {
+  pendingTabPath = path;
+  confirmTextEl.textContent = '有未保存的修改，仍要切换？';
+  confirmEl.hidden = false;
+}
+confirmGoBtn.onclick = function () { var p = pendingTabPath; hideConfirm(); if (p) loadTab(p); };
+confirmStayBtn.onclick = function () { hideConfirm(); };
+function requestTab(path) {
+  if (creds && bootState === 'ready' && frameDirty()) { showConfirm(path); return; }
+  hideConfirm();
+  loadTab(path);
+}
+function showBar(text, fn) {
+  barTextEl.textContent = text;
+  barBtn.onclick = fn || null;
+  barEl.hidden = false;
+}
+function hideRetry() { retryEl.hidden = true; }
+function showRetry(text, btnLabel, fn) {
+  frameSeq++;
+  if (frameTimer) { clearTimeout(frameTimer); frameTimer = 0; }
+  frame.style.display = 'none';
+  msgEl.style.display = 'none';
+  retryTextEl.textContent = text;
+  retryBtn.textContent = btnLabel || '重试';
+  retryBtn.onclick = fn || null;
+  retryEl.hidden = false;
+}
+function showMsg(t) {
+  frameSeq++;
+  if (frameTimer) { clearTimeout(frameTimer); frameTimer = 0; }
+  frame.style.display = 'none';
+  retryEl.hidden = true;
+  msgEl.style.display = 'block';
+  msgEl.textContent = t;
+}
+// initData 取数（中 2）：首选官方脚本给的
+// Telegram.WebApp.initData；脚本没加载出来或没给
+// 数据时，自行解析 location.hash 里的 tgWebAppData
+// 兜底（官方脚本本来就是从那里解析出 initData
+// 的）。两路都空才算没数据，并区分「脚本没加载
+// 出来」（可重试）与「不在 Telegram 里打开」。
+function initDataFromHash() {
+  var h = String(location.hash || '');
+  if (h.charAt(0) === '#') h = h.slice(1);
+  if (!h) return '';
+  var parts = h.split('&');
+  for (var i = 0; i < parts.length; i++) {
+    var eq = parts[i].indexOf('=');
+    if (eq > 0 && parts[i].slice(0, eq) === 'tgWebAppData') {
+      try { return decodeURIComponent(parts[i].slice(eq + 1)); } catch (e) { return ''; }
+    }
+  }
+  return '';
+}
+function getInitData() {
+  var tg = window.Telegram && window.Telegram.WebApp;
+  if (tg && tg.initData) return { data: tg.initData, sdkFailed: false };
+  var hd = initDataFromHash();
+  if (hd) return { data: hd, sdkFailed: false };
+  return { data: '', sdkFailed: !tg };
+}
+// 验签请求（批 A 契约 + 低 13）：带 12 秒超时，
+// 不让请求挂死在「正在验证身份…」；结论按状态码
+// 归因——200 成功 / 503 服务端暂不可用 / 429 尝
+// 试过频 / 403、400 凭据失败 / 其余与网络异常归
+// 暂时失败，不再笼统报「网络不畅」。
+function doAuth(done) {
+  var got = getInitData();
+  if (!got.data) { done({ ok: false, kind: 'nodata', sdkFailed: got.sdkFailed }); return; }
+  var settled = false;
+  var timer = 0;
+  var ctl = null;
+  function finish(res) {
+    if (settled) return;
+    settled = true;
+    if (timer) { clearTimeout(timer); timer = 0; }
+    done(res);
+  }
+  try {
+    if (window.AbortController) {
+      ctl = new AbortController();
+      timer = setTimeout(function () { try { ctl.abort(); } catch (e) {} }, 12000);
+    }
+  } catch (e) { ctl = null; }
+  var opts = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ initData: got.data }) };
+  if (ctl) opts.signal = ctl.signal;
+  fetch('/api/app-auth', opts).then(function (r) {
+    return r.json().then(function (d) { return { status: r.status, d: d }; }, function () { return { status: r.status, d: null }; });
+  }).then(function (res) {
+    var d = res.d;
+    if (res.status === 200 && d && d.ok && d.u && d.s) {
+      finish({ ok: true, creds: d, exp: Number(d.exp || d.e || 0) });
+    } else if (res.status === 503) {
+      finish({ ok: false, kind: 'unavailable' });
+    } else if (res.status === 429) {
+      finish({ ok: false, kind: 'rate' });
+    } else if (res.status === 403 || res.status === 400) {
+      finish({ ok: false, kind: 'cred', error: (d && d.error) || '' });
+    } else {
+      finish({ ok: false, kind: 'temp' });
+    }
+  }).catch(function () { finish({ ok: false, kind: 'temp' }); });
+}
+// 会话续期（中 1）：凭据到期前 10 分钟静默换新会
+// 话并重载当前页签（地址换上新凭据）；换新失败
+// 每分钟重试；到期看门狗再兜一次，仍不行才弹恢
+// 复层。页面从后台回前台且已进入续期窗时立即补
+// 一次，不等可能被系统节流的定时器。
+function scheduleSessionTimers() {
+  if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = 0; }
+  if (expireTimer) { clearTimeout(expireTimer); expireTimer = 0; }
+  if (!credsExp) return;
+  var now = Date.now();
+  var untilRefresh = credsExp - 600000 - now;
+  if (untilRefresh < 30000) untilRefresh = 30000;
+  refreshTimer = setTimeout(proactiveRefresh, Math.min(untilRefresh, 2147483647));
+  expireTimer = setTimeout(expireWatchdog, Math.min(Math.max(credsExp - now, 0) + 2000, 2147483647));
+}
+function proactiveRefresh() {
+  refreshSession(function (ok) {
+    if (ok) {
+      reloadAfterRefresh();
+    } else {
+      refreshTimer = setTimeout(proactiveRefresh, 60000);
+    }
+  });
+}
+// 续期成功后的重载也要过草稿守卫（批 C，中 5）：
+// 当前页有未保存修改时不静默重载，弹恢复层让用
+// 户决定（凭据已换新，只推迟重载）。
+function reloadAfterRefresh() {
+  if (bootState !== 'ready' || !retryEl.hidden) return;
+  if (frameDirty()) {
+    showRetry('会话已续期，但当前页有未保存的修改，没有自动刷新。点「刷新页面」重载页面（未保存的修改会丢失）。', '刷新页面', function () { loadTab(curTab); });
+    return;
+  }
+  loadTab(curTab);
+}
+function expireWatchdog() {
+  refreshSession(function (ok) {
+    if (ok) {
+      reloadAfterRefresh();
+    } else {
+      showRetry('会话已过期，自动续期没成功。点「重新进入」重新验证身份，或关闭小程序后重新打开。', '重新进入', bootApp);
+    }
+  });
+}
+function refreshSession(done) {
+  var my = ++authSeq;
+  doAuth(function (res) {
+    if (my !== authSeq) { if (done) done(false); return; }
+    if (res.ok) {
+      creds = res.creds;
+      credsExp = res.exp;
+      scheduleSessionTimers();
+      if (done) done(true);
+    } else if (done) {
+      done(false);
+    }
+  });
+}
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden || !creds) return;
+  if (credsExp && credsExp - Date.now() < 600000) proactiveRefresh();
+});
+// iframe 加载结果检视（低 12 + 中 1）：外壳与三
+// 页同源，可读 iframe 文档文本。正常页淡入；会
+// 话失效页先静默换新会话重载本页签、换不动才弹
+// 恢复层；服务不可用页亮错误条给重试，不把错误
+// 页装成正常页淡入。
+function inspectFrame(seq) {
+  var t = '';
+  try {
+    var d = frame.contentDocument;
+    if (d && d.body) t = String(d.body.textContent || '');
+  } catch (e) { t = ''; }
+  if (isShortErrorPage(t, '链接无效或已过期')) {
+    hideBar();
+    refreshSession(function (ok) {
+      if (seq !== frameSeq) return;
+      if (ok) loadTab(curTab);
+      else showRetry('会话已过期，自动续期没成功。点「重新进入」重新验证身份，或关闭小程序后重新打开。', '重新进入', bootApp);
+    });
+    return;
+  }
+  if (isShortErrorPage(t, '服务暂时不可用')) {
+    showBar('服务暂时不可用，请稍后重试。', function () { loadTab(curTab); });
+    return;
+  }
+  hideBar();
+  frameShow(seq);
+}
+// 错误页判定收紧（-v170b3）：失效/不可用页的特征是
+// 「整页只有一句短文案」——正文 trim 后以标记开头、
+// 且总长 ≤ 120 字才算错误页。实测量级：三页链接无
+// 效页正文 27/28/27 字、服务暂时不可用页 14 字，
+// 120 留足余量；正常页正文是千字级（引导页约 1.6
+// 万字），且引导页常见问题里正当引用了「链接无效
+// 或已过期」原句——旧口径只查子串包含会把引导页误
+// 判成失效页、续期重载死循环（本版修复点）。
+function isShortErrorPage(t, marker) {
+  var s = String(t || '').trim();
+  return s.length > 0 && s.length <= 120 && s.indexOf(marker) === 0;
+}
+function loadTab(path) {
+  if (!creds) {
+    if (bootState !== 'booting') bootApp();
+    return;
+  }
+  if (credsExp && credsExp <= Date.now()) {
+    refreshSession(function (ok) {
+      if (ok) loadTab(path);
+      else showRetry('会话已过期，自动续期没成功。点「重新进入」重新验证身份，或关闭小程序后重新打开。', '重新进入', bootApp);
+    });
+    return;
+  }
+  curTab = path;
+  hideConfirm();
+  hideRetry();
+  for (var i = 0; i < tabBtns.length; i++) {
+    tabBtns[i].className = tabBtns[i].getAttribute('data-tab') === path ? 'on' : '';
+  }
+  msgEl.style.display = 'none';
+  frame.style.display = 'block';
+  var seq = ++frameSeq;
+  frame.style.opacity = '0';
+  frame.onload = function () { inspectFrame(seq); };
+  frame.src = path + '?u=' + encodeURIComponent(creds.u) + '&e=' + encodeURIComponent(creds.e) + '&s=' + encodeURIComponent(creds.s);
+  if (frameTimer) clearTimeout(frameTimer);
+  frameTimer = setTimeout(function () {
+    if (seq !== frameSeq) return;
+    showBar('页面加载较慢，可能网络不畅，点此重试。', function () { loadTab(curTab); });
+  }, 1600);
+}
+for (var j = 0; j < tabBtns.length; j++) {
+  tabBtns[j].addEventListener('click', function () {
+    requestTab(this.getAttribute('data-tab'));
+  });
+}
+// 主题衔接（低 14）：外壳底色与页签条跟随
+// Telegram 主题参数，顶栏与背景色同步给客户端，
+// 不再写死深色、与浅色主题割裂；三页内部设计不
+// 动。主题切换时经 themeChanged 事件重取。
+var themeHooked = false;
+function applyTheme() {
+  var tg = window.Telegram && window.Telegram.WebApp;
+  if (!tg) return;
+  var tp = tg.themeParams || {};
+  var bg = tp.bg_color || '';
+  var sec = tp.secondary_bg_color || '';
+  if (bg) {
+    document.documentElement.style.background = bg;
+    document.body.style.background = bg;
+    frame.style.background = bg;
+  }
+  if (sec) tabsEl.style.background = sec;
+  if (tp.text_color) {
+    msgEl.style.color = tp.text_color;
+    retryEl.style.color = tp.text_color;
+  }
+  try { if (tg.setHeaderColor) tg.setHeaderColor(sec || bg || '#17212b'); } catch (e) {}
+  try { if (tg.setBackgroundColor) tg.setBackgroundColor(bg || '#0f141a'); } catch (e) {}
+  if (!themeHooked && tg.onEvent) {
+    themeHooked = true;
+    try { tg.onEvent('themeChanged', applyTheme); } catch (e) {}
+  }
+}
+// boot（低 13）：失败按归因给明确错误 + 重试入
+// 口（恢复层按钮、或错误态下点任意页签都会重走
+// boot），不再一次性失败只能关掉小程序重开。
+function bootApp() {
+  if (bootState === 'booting') return;
+  hideBar();
+  hideRetry();
+  var got = getInitData();
+  if (!got.data) {
+    bootState = 'error';
+    if (got.sdkFailed) {
+      showRetry('身份组件加载失败，请检查网络后重试。', '重试', bootApp);
+    } else {
+      showMsg('请在 Telegram 中打开本小程序：回到与机器人的聊天，点聊天列表或机器人资料页上的「打开」。');
+    }
+    return;
+  }
+  var tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) {
+    if (tg.ready) tg.ready();
+    if (tg.expand) tg.expand();
+  }
+  bootState = 'booting';
+  showMsg('正在验证身份…');
+  var my = ++authSeq;
+  doAuth(function (res) {
+    if (my !== authSeq) return;
+    if (res.ok) {
+      creds = res.creds;
+      credsExp = res.exp;
+      bootState = 'ready';
+      scheduleSessionTimers();
+      loadTab(curTab);
+    } else {
+      bootState = 'error';
+      if (res.kind === 'unavailable') {
+        showRetry('服务暂时不可用，身份验证没完成，请稍后重试。', '重试', bootApp);
+      } else if (res.kind === 'rate') {
+        showRetry('验证尝试过于频繁，请稍后再试。', '重试', bootApp);
+      } else if (res.kind === 'cred') {
+        showRetry(ERR_TEXT[res.error] || '身份验证失败，请关掉小程序后重新打开。', '重新进入', bootApp);
+      } else if (res.kind === 'nodata' && res.sdkFailed) {
+        showRetry('身份组件加载失败，请检查网络后重试。', '重试', bootApp);
+      } else {
+        showRetry('网络不畅，身份验证没完成，请检查网络后重试。', '重试', bootApp);
+      }
+    }
+  });
+}
+// 链接打开中继（-v174b11 引入，-v174b12 回执诚实
+// 化）：内嵌页（iframe 子页）自带的 Telegram SDK
+// 够不到客户端桥——桥只注入顶层帧，子页调
+// openTelegramLink 发出的事件到不了客户端（访客列
+// 表「话题」按钮在小程序里点了没反应就是这个断
+// 点）。子页改把要打开的链接用 postMessage 递上
+// 来，外壳在顶层帧代为打开并回执。只认自家 iframe
+// 发来、形态合格且 https://t.me/ 开头的请求，其余
+// 一律静默忽略。
+// -v174b12 审计四修：①回执带结果 opened——SDK 组
+// 件加载失败（__tgSdkFailed 已置位）时不走 SDK；
+// window.open 被弹窗策略拦截返回 null 算没打开，
+// 回 opened:false 让子页立即兜底，不再装作成功。
+// ②请求带每击唯一 id 与发送时刻，ack 回显 id，子
+// 页只认领自己的回执；消息在途超过 900ms（子页兜
+// 底多半已触发）跳过打开、回 opened:false 标
+// stale，防双重打开。③两路都没打开时留痕：
+// window.__tgRelayFailCount 计数 + console 标记，
+// 供排障读取。④同 url 800ms 内去重，防连点连开
+// （子页侧另有在途守卫，双保险）。
+var tgRelayLastUrl = '', tgRelayLastAt = 0, tgRelayLastOpened = false;
+window.addEventListener('message', function (ev) {
+  try {
+    if (!ev || ev.origin !== location.origin) return;
+    if (ev.source !== frame.contentWindow) return;
+    var d = ev.data;
+    if (!d || typeof d !== 'object' || d.type !== 'tg-open-link') return;
+    var relayUrl = String(d.url || '');
+    if (relayUrl.indexOf('https://t.me/') !== 0) return;
+    var relayNow = Date.now();
+    function relayAck(opened, stale) {
+      try { ev.source.postMessage({ type: 'tg-open-link-ack', id: d.id, opened: !!opened, stale: !!stale }, ev.origin); } catch (e) {}
+    }
+    if (typeof d.ts === 'number' && relayNow - d.ts > 900) { relayAck(false, true); return; }
+    if (relayUrl === tgRelayLastUrl && relayNow - tgRelayLastAt < 800) { relayAck(tgRelayLastOpened, false); return; }
+    var relayOpened = false;
+    if (!window.__tgSdkFailed) {
+      try {
+        if (window.Telegram && Telegram.WebApp && Telegram.WebApp.openTelegramLink) { Telegram.WebApp.openTelegramLink(relayUrl); relayOpened = true; }
+      } catch (e) {}
+    }
+    if (!relayOpened) {
+      var relayWin = null;
+      try { relayWin = window.open(relayUrl, '_blank'); } catch (e) {}
+      relayOpened = !!relayWin;
+    }
+    tgRelayLastUrl = relayUrl; tgRelayLastAt = relayNow; tgRelayLastOpened = relayOpened;
+    if (!relayOpened) {
+      window.__tgRelayFailCount = (window.__tgRelayFailCount || 0) + 1;
+      try { console.warn('[tg-open-link] relay failed to open: ' + relayUrl); } catch (e) {}
+    }
+    relayAck(relayOpened, false);
+  } catch (e) {}
+});
+applyTheme();
+bootApp();
+</script>
+<script>
+// ===== WebView 保活（Telegram iOS WebView keepalive）=====
+// 这是 Telegram iOS WebView 的保活构成，不是探针、也不是日志层：
+// 外壳 window 上注册两条 passive 空转监听（touchmove / scroll，
+// 处理函数 webviewKeepaliveNoop 本身什么都不做，注册在位才是
+// 关键）；另有每 250ms 一次的跨框采样，读内容 iframe 的滚动
+// 位置、高度与焦点元素（采样串字段 ifY / ifH / ifAe），只在
+// 采样值变化时写入一个隐形节点（opacity:0、pointer-events
+// none、带 aria-hidden）。
+// 这套构成是真机逐级拆解实证的承重件：删掉任一监听或停掉
+// 采样，iOS WebView 会在拖动等手势中失活（输入框焦点被夺
+// 走）。勿删、勿改节奏与字段、勿「优化」。外围仅两点（b23
+// 起）：页面隐藏（document.hidden）时跳过采样 tick；隐形
+// 节点带 aria-hidden。
+(function () {
+  var webviewKeepaliveBarText = null;
+  function webviewKeepaliveElementName(el) {
+    if (!el) return 'null';
+    var s = el.tagName || '?';
+    if (el.id) s += '#' + el.id;
+    return s;
+  }
+  function webviewKeepaliveSample() {
+    var f = document.getElementById('appframe');
+    if (!f) return 'if=no';
+    try {
+      var w = f.contentWindow;
+      if (!w) return 'if=nowin';
+      return 'ifY=' + Math.round(w.pageYOffset || 0) + ' ifH=' + w.innerHeight + ' ifAe=' + webviewKeepaliveElementName(w.document.activeElement);
+    } catch (e) { return 'if=ERR'; }
+  }
+  function webviewKeepaliveNoop() {}
+  var webviewKeepaliveBar = document.createElement('div');
+  webviewKeepaliveBar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:rgba(10,16,22,.85);color:#9fe8a9;font:9px/1.35 monospace;padding:3px 6px;pointer-events:none;max-height:52px;overflow:hidden;opacity:0;';
+  webviewKeepaliveBarText = document.createElement('div');
+  webviewKeepaliveBarText.style.cssText = 'white-space:pre-wrap;word-break:break-all;';
+  webviewKeepaliveBar.appendChild(webviewKeepaliveBarText);
+  webviewKeepaliveBar.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(webviewKeepaliveBar);
+  window.addEventListener('touchmove', webviewKeepaliveNoop, { passive: true });
+  window.addEventListener('scroll', webviewKeepaliveNoop, { passive: true });
+  var webviewKeepaliveLastSample = '';
+  setInterval(function () {
+    if (document.hidden) return;
+    var s = webviewKeepaliveSample();
+    if (s !== webviewKeepaliveLastSample) { webviewKeepaliveLastSample = s; webviewKeepaliveBarText.textContent = s; }
+  }, 250);
+  webviewKeepaliveBarText.textContent = webviewKeepaliveSample();
+})();
+</script>
+</body>
+</html>`;
+}
+
+function handleAppShellPage() {
+  return new Response(buildAppShellPage(), {
+    status: 200,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+      'x-content-type-options': 'nosniff'
+    }
+  });
+}
+
 async function sendTestVerifyPrompt(
   chatId,
   env,
@@ -8043,7 +8823,7 @@ function buildPassPage(params) {
           bad_signature: '通行证无效或已过期，请联系管理员重新发放。',
           bad_initdata: '验证信息已失效或无法确认身份，请关闭本页，回到与机器人的对话里重新点开通行证。',
           used_or_invalid: '这张通行证已使用或已失效，请联系管理员重新发放。',
-          blocked: '账号已被封禁，通行证无法使用，请联系管理员。'
+          blocked: '账号已被管理员拉黑，通行证无法使用，请联系管理员。'
         };
         st.textContent = msgs[d.error] || ('确认失败：' + (d.error || '未知错误'));
       }
@@ -10285,7 +11065,7 @@ async function handleAdminCommand(
 
     await sendEphemeralTopicNotice(
       message,
-      `🚫 已封禁访客 ${userId}。`,
+      `🚫 已拉黑访客 ${userId}。`,
       env,
       ctx
     );
@@ -10316,7 +11096,7 @@ async function handleAdminCommand(
 
     await sendEphemeralTopicNotice(
       message,
-      `✅ 已解除访客 ${userId} 的封禁。`,
+      `✅ 已为访客 ${userId} 除黑。`,
       env,
       ctx
     );
@@ -10585,64 +11365,109 @@ if (parsed.command === 'card') {
       return true;
     }
 
-    // 删除对象以「目标访客记录里的话题」为准，不用当前
-    // 消息所在的话题：在 A 的话题里执行 /terminate B 时，
-    // 用当前话题会删掉 A 的话题、解绑 B，两边都错位。
+    // 与网页访客列表「连话题、私聊一起清空」完全同款
+    // （主人 2026-12-07 亲点）：先落 intent 审计 →
+    // 清私聊侧全部副本 → purgeManagedUser 连话题带
+    // 档案整删。旧版「只删话题、解绑留档」的口径就此
+    // 退役；删除对象仍以目标访客记录里的话题为准，
+    // 不用当前消息所在的话题（在 A 的话题里执行
+    // /terminate B 时不能误删 A 的话题）。
     const targetUser =
       await dbUserGet(userId, env);
-    const targetTopicId = targetUser?.topic_id
-      ? String(targetUser.topic_id)
-      : '';
 
-    if (!targetTopicId) {
-      await dbUserUpdate(
-        userId,
-        {
-          topic_id: null,
-          info_card_message_id: null,
-          topic_creating: false,
-          topic_lock_at: null
-        },
-        env,
-        { touchActivity: false }
-      );
-
+    if (!targetUser) {
       await sendTopicNotice(
         message,
-        'ℹ️ 该访客没有话题可删除，已清除其话题绑定。',
+        'ℹ️ 该访客的记录已不存在，无需处理。',
         env
       );
 
       return true;
     }
 
-    try {
-      await telegramApi(
-        env.BOT_TOKEN,
-        'deleteForumTopic',
-        {
-          chat_id: env.ADMIN_GROUP_ID,
-          message_thread_id:
-            Number(targetTopicId)
-        }
-      );
+    const adminId = String(message.from?.id || '');
 
-      await dbUserUpdate(
-        userId,
-        {
-          topic_id: null,
-          info_card_message_id: null,
-          topic_creating: false,
-          topic_lock_at: null
-        },
+    try {
+      await writeAdminAuditStrict(
         env,
-        { touchActivity: false }
+        adminId,
+        'delete',
+        userId,
+        'intent',
+        'wipe'
       );
     } catch (error) {
+      console.error(
+        '写入删除 intent 审计失败，/terminate 已中止：',
+        error?.message || error
+      );
+
       await sendTopicNotice(
         message,
-        `❌ 删除话题失败：` +
-        `${error?.message || error}。`,
+        '❌ 审计记录写入失败，本次删除未执行，请稍后重试。',
+        env
+      );
+
+      return true;
+    }
+
+    const targetTopicId = targetUser?.topic_id
+      ? String(targetUser.topic_id)
+      : '';
+
+    // 在目标自己的话题里执行时，话题随即被删、无处
+    // 回执，保持沉默；用参数在别的话题里执行时才回
+    // 一条结果通知。
+    const inOwnTopic =
+      !!targetTopicId &&
+      String(message.message_thread_id || '') ===
+        targetTopicId;
+
+    const wipe = await wipeConversationCopies(
+      userId,
+      env,
+      false
+    );
+
+    const topicDeleted = await purgeManagedUser(
+      userId,
+      true,
+      env
+    );
+
+    await writeAdminAudit(
+      env,
+      adminId,
+      'delete',
+      userId,
+      'ok',
+      'wipe'
+    );
+
+    if (parsed.argument && !inOwnTopic) {
+      const lines = [
+        `🧹 已彻底删除访客 ${userId}：`,
+        `· 私聊删除 ${wipe.private.ok} 条` +
+          (wipe.private.failed
+            ? `，${wipe.private.failed} 条删不掉（多为超过 48 小时）`
+            : ''),
+        targetTopicId
+          ? topicDeleted
+            ? '· 话题已删除，访客档案已删除。'
+            : '· 访客档案已删除；话题删除未成功，可能仍残留在群里。'
+          : '· 访客档案已删除（该访客没有话题）。'
+      ];
+
+      if (wipe.partial) {
+        lines.push(
+          `本次调用预算已用完，还有约 ${wipe.remaining} 组私聊消息未处理；` +
+            '残余副本的配对记录已随档案一并清除，无法再按配对补删。'
+        );
+      }
+
+      await sendTopicNotice(
+        message,
+        lines.join('\n'),
         env
       );
     }
@@ -11429,7 +12254,7 @@ async function handleUserCardCallback(
         await answerCallback(
           callbackQuery.id,
           env,
-          '⚠️ 对方已被封禁，请先解封再设为信任。',
+          '⚠️ 对方已被拉黑，请先除黑再设为信任。',
           true
         );
 
@@ -11597,11 +12422,11 @@ async function handleUserCardCallback(
     let toast = '✅ 操作成功。';
 
     if (action === 'block') {
-      toast = '🚫 已屏蔽该访客。';
+      toast = '🚫 已拉黑该访客。';
     }
 
     if (action === 'unblock') {
-      toast = '✅ 已解除屏蔽。';
+      toast = '✅ 已为该访客除黑。';
     }
 
     await answerCallback(
@@ -11726,10 +12551,22 @@ async function handleCallbackQuery(
     return;
   }
 
+  if (data.startsWith('selfupd:')) {
+    await handleSelfUpdateCallback(
+      callbackQuery,
+      env,
+      origin,
+      ctx
+    );
+
+    return;
+  }
+
   if (data.startsWith('updchk:')) {
     await handleUpdateCheckCallback(
       callbackQuery,
-      env
+      env,
+      origin
     );
 
     return;
@@ -11786,6 +12623,39 @@ async function noteBotBlocked(
     );
   }
 
+  // 拉黑即重置（-v170b4）：就在这次被屏蔽跃迁的收口
+  // 处处理——已验证访客改回待验证、信任双清，收尾与
+  // 「重置验证」（列表 reset / /reverify）同口径：作
+  // 废待用通行证与在途顺序点击题；验证提示与欢迎回
+  // 执槽位同既有重置一样不碰。管理员封禁者绝不降级
+  // （封禁标记优先）；待验证 / 未开始者无动作。重置
+  // 只认这次跃迁（占用成功才走到这里），解除拉黑不
+  // 做任何恢复。与话题 / 提醒开关无关：没话题或提醒
+  // 关着，重置照常发生，只是无从在提醒里写明。
+  let blockResetHadTrust = null;
+
+  if (
+    !user.is_blocked &&
+    user.user_state === USER_STATE.VERIFIED
+  ) {
+    blockResetHadTrust = isTrustedRow(user);
+
+    await dbUserUpdate(
+      userId,
+      {
+        user_state: USER_STATE.PENDING,
+        is_trusted: 0,
+        relay_exempt: 0
+      },
+      env,
+      { touchActivity: false }
+    );
+
+    await voidUserPass(env, userId);
+
+    await dbConfigDelete(`seq:${userId}`, env);
+  }
+
   if (user.is_blocked || !user.topic_id) {
     return;
   }
@@ -11800,6 +12670,17 @@ async function noteBotBlocked(
     return;
   }
 
+  let noticeText = await textConfig(
+    'block_notice_text',
+    env
+  );
+
+  if (blockResetHadTrust !== null) {
+    noticeText += blockResetHadTrust
+      ? '\n已同步重置为待验证，信任已撤销。'
+      : '\n已同步重置为待验证。';
+  }
+
   let sent = null;
 
   try {
@@ -11810,7 +12691,7 @@ async function noteBotBlocked(
         chat_id: env.ADMIN_GROUP_ID,
         message_thread_id:
           Number(user.topic_id),
-        text: await textConfig('block_notice_text', env),
+        text: noticeText,
         reply_markup: SYS_TAG_MARKUP
       }
     );
@@ -13401,13 +14282,14 @@ async function purgeManagedUser(
 /*                         自动检查更新（改版新增）                             */
 /* -------------------------------------------------------------------------- */
 
-const BOT_VERSION = 'v1.6.3';
+const BOT_VERSION = 'v1.7.6';
 const UPDATE_REPO = 'realadmin/TGbot-D1';
 const UPDATE_CACHE_KEY = 'sys:latest-release';
 const UPDATE_NOTIFIED_KEY = 'sys:update-notified';
 const UPDATE_FRESH_MS = 6 * 60 * 60 * 1000;
 const UPDATE_NEGATIVE_MS = 30 * 60 * 1000;
 const UPDATE_MANUAL_FLOOR_MS = 5 * 60 * 1000;
+const UPDATE_ASSET_NAME = 'TGbot-D1-3.0.5-enhanced.js';
 
 function compareVersions(a, b) {
   const parse = (value) =>
@@ -13446,6 +14328,134 @@ async function readUpdateCache(env) {
   }
 }
 
+// 自更新下载目标：发行版资产里的独立 .js 文件（部署包
+// zip 不处理）；候选优先含 enhanced 的，其次任意 .js。
+// 没有可用资产时返回 null（自更新按钮不出现）。
+function pickReleaseAsset(assets) {
+  if (!Array.isArray(assets)) {
+    return null;
+  }
+
+  const jsAssets = assets.filter(
+    (a) =>
+      a &&
+      String(a.name || '')
+        .toLowerCase()
+        .endsWith('.js') &&
+      a.url
+  );
+
+  if (!jsAssets.length) {
+    return null;
+  }
+
+  const chosen =
+    jsAssets.find((a) =>
+      String(a.name)
+        .toLowerCase()
+        .includes('enhanced')
+    ) || jsAssets[0];
+
+  return {
+    name: String(chosen.name),
+    url: String(chosen.url),
+    size: Number(chosen.size) || 0
+  };
+}
+
+// 版本发现第一顺位：网页跳转。未鉴权 GitHub API 按出口
+// IP 限流，Workers 共享出口常年被拒（2026-11-16 起检查
+// 连续失败、卡上一直是旧缓存）；github.com 的
+// /releases/latest 会 302 到最新版的 tag 页，不受该限
+// 流影响。发行名跳转里没有，用 tag 顶替；资产指向该
+// tag 的直链下载地址。
+async function fetchLatestReleaseViaWeb() {
+  const response = await fetch(
+    `https://github.com/${UPDATE_REPO}/releases/latest`,
+    {
+      redirect: 'manual',
+      headers: {
+        'User-Agent': 'tgbotd1-update-check'
+      },
+      signal: AbortSignal.timeout(8000)
+    }
+  );
+
+  const location =
+    response.headers?.get?.('location') || '';
+
+  const match = location.match(
+    /\/releases\/tag\/([^/?#]+)/
+  );
+
+  if (!match) {
+    throw new Error(
+      `GitHub 网页跳转异常（HTTP ${response.status}）`
+    );
+  }
+
+  let tag = match[1];
+
+  try {
+    tag = decodeURIComponent(tag);
+  } catch (_) {
+    // 解码失败就用原样
+  }
+
+  return {
+    tag,
+    url:
+      `https://github.com/${UPDATE_REPO}` +
+      `/releases/tag/${tag}`,
+    name: tag,
+    asset: {
+      name: UPDATE_ASSET_NAME,
+      url:
+        `https://github.com/${UPDATE_REPO}` +
+        `/releases/download/${tag}/${UPDATE_ASSET_NAME}`,
+      size: 0
+    }
+  };
+}
+
+// 两路发现：先网页跳转，失败回退 GitHub API；两路都
+// 失败时抛出 API 一路的错误（原因通常更具体）。
+async function fetchLatestReleaseAny() {
+  try {
+    return await fetchLatestReleaseViaWeb();
+  } catch (webError) {
+    return fetchLatestRelease();
+  }
+}
+
+// 检查失败原因的短句（写进缓存并上卡）：只留类别，
+// 不把整段错误信息塞进卡片。
+function updateErrorShort(error) {
+  const message = String(
+    error?.message || error || ''
+  );
+
+  const status = message.match(/GitHub API (\d{3})/);
+
+  if (status) {
+    return `GitHub 返回 ${status[1]}`;
+  }
+
+  if (
+    error?.name === 'TimeoutError' ||
+    error?.name === 'AbortError' ||
+    /timeout|timed out/i.test(message)
+  ) {
+    return '请求超时';
+  }
+
+  if (message.includes('GitHub 网页跳转异常')) {
+    return 'GitHub 网页异常';
+  }
+
+  return '网络错误';
+}
+
 async function fetchLatestRelease() {
   const response = await fetch(
     `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`,
@@ -13477,7 +14487,8 @@ async function fetchLatestRelease() {
     url: rawUrl.startsWith('https://github.com/')
       ? rawUrl
       : `https://github.com/${UPDATE_REPO}/releases`,
-    name: String(data.name || data.tag_name)
+    name: String(data.name || data.tag_name),
+    asset: pickReleaseAsset(data.assets)
   };
 }
 
@@ -13500,12 +14511,13 @@ async function checkForUpdates(env, force = false) {
   let next;
 
   try {
-    const release = await fetchLatestRelease();
+    const release = await fetchLatestReleaseAny();
 
     next = {
       tag: release.tag,
       url: release.url,
       name: release.name,
+      asset: release.asset,
       checkedAt: now,
       lastAttempt: now,
       lastOk: true
@@ -13530,9 +14542,11 @@ async function checkForUpdates(env, force = false) {
       tag: cache?.tag || null,
       url: cache?.url || null,
       name: cache?.name || null,
+      asset: cache?.asset || null,
       checkedAt: cache?.checkedAt || 0,
       lastAttempt: now,
-      lastOk: false
+      lastOk: false,
+      lastError: updateErrorShort(error)
     };
   }
 
@@ -13547,6 +14561,22 @@ async function checkForUpdates(env, force = false) {
     next.tag &&
     compareVersions(next.tag, BOT_VERSION) > 0
   ) {
+    if (force) {
+      // 手动检查（检查更新卡 / /version 命令）：结果当
+      // 场就摆在发起人面前，卡片与命令回复本身就是通
+      // 知，不再另发一条大意相同的独立通知（主人
+      // 2026-11-23 指出连发两条太累赘）。仍占用通知名
+      // 额：这个版本已经当面告知过，之后被动检查不再
+      // 对同一版本补发。
+      await dbConfigClaim(
+        UPDATE_NOTIFIED_KEY,
+        next.tag,
+        env
+      );
+
+      return next;
+    }
+
     // 先原子占用通知名额再发送，避免并发检查重复通知；
     // 若一个管理员都没送达，释放名额留待下次重试。
     const claimed = await dbConfigClaim(
@@ -13556,6 +14586,28 @@ async function checkForUpdates(env, force = false) {
     );
 
     if (claimed) {
+      // 文案按自更新就绪状态分流：就绪时引导去检查更
+      // 新卡点一键更新；未配置/令牌不可用时保留手动部
+      // 署说明。
+      let suReady = false;
+
+      try {
+        const suState = await selfUpdateCardState(
+          env,
+          next
+        );
+
+        suReady = suState.line === '自更新：就绪';
+      } catch (_) {
+        suReady = false;
+      }
+
+      const guidance = suReady
+        ? '自更新已就绪：打开机器人的「检查更新」，' +
+          '点「一键更新」即可自动完成更新。'
+        : '到 GitHub 仓库的 Release 页下载新版代码，' +
+          '粘贴到 Worker 里部署即可（与平时部署方法相同）。';
+
       let delivered = 0;
 
       for (const adminId of
@@ -13570,8 +14622,7 @@ async function checkForUpdates(env, force = false) {
                 '🆕 <b>机器人有新版本可用</b>\n\n' +
                 `当前版本：${BOT_VERSION}\n` +
                 `最新版本：<a href="${escapeHtml(next.url)}">${escapeHtml(next.tag)}</a>\n\n` +
-                '到 GitHub 仓库的 Release 页下载新版代码，' +
-                '粘贴到 Worker 里部署即可（与平时部署方法相同）。',
+                guidance,
               parse_mode: 'HTML',
               disable_web_page_preview: true,
               reply_markup: SYS_TAG_MARKUP
@@ -13634,10 +14685,14 @@ function describeUpdateState(cache, displayTz) {
   }
 
   if (!cache.lastOk) {
+    const reason = cache.lastError
+      ? `（${cache.lastError}）`
+      : '';
+
     return {
       status: 'stale',
       line:
-        `最新版本：${cache.tag}（已是最新，上次成功检查：${timeText}；最近一次检查失败，显示上次结果）`
+        `最新版本：${cache.tag}（已是最新，上次成功检查：${timeText}；最近一次检查失败${reason}，显示上次结果）`
     };
   }
 
@@ -13791,7 +14846,8 @@ async function handlePauseCallback(
 
 async function handleUpdateCheckCallback(
   callbackQuery,
-  env
+  env,
+  origin = ''
 ) {
   const senderId =
     String(callbackQuery.from.id);
@@ -13812,6 +14868,8 @@ async function handleUpdateCheckCallback(
 
   const messageId =
     callbackQuery.message.message_id;
+
+  await selfUpdateRelayStep(env, origin, true);
 
   const before = await readUpdateCache(env);
 
@@ -13848,6 +14906,26 @@ async function handleUpdateCheckCallback(
       '手动检查最短间隔 5 分钟。）';
   }
 
+  const suState = await selfUpdateCardState(env, state);
+
+  if (suState.line) {
+    text += `\n${suState.line}`;
+  }
+
+  // 确认期（已切换、接力确认尚未落定）：卡面明示确
+  // 认中，且不给更新/回滚按钮，防主人中途再点。
+  const suPending = await readSelfUpdatePending(env);
+  const confirming = Boolean(
+    suPending &&
+      suPending.kind === 'update' &&
+      !suPending.concluded
+  );
+
+  if (confirming) {
+    text +=
+      `\n⏳ 更新确认中：已切换到 ${escapeHtml(suPending.target || '')}，确认尚未完成。给机器人发任意一条消息，或稍后再打开本卡，即可完成确认。`;
+  }
+
   const keyboard = [];
 
   if (
@@ -13858,6 +14936,24 @@ async function handleUpdateCheckCallback(
       {
         text: '⬇️ 打开 Release 页',
         url: state.url
+      }
+    ]);
+  }
+
+  if (suState.canUpdate && !confirming) {
+    keyboard.push([
+      {
+        text: `🆙 一键更新到 ${state.tag}`,
+        callback_data: 'selfupd:ask'
+      }
+    ]);
+  }
+
+  if (suState.canRollback && !confirming) {
+    keyboard.push([
+      {
+        text: '↩️ 回滚到上一版',
+        callback_data: 'selfupd:rbask'
       }
     ]);
   }
@@ -13887,10 +14983,1619 @@ async function handleUpdateCheckCallback(
 }
 
 /* -------------------------------------------------------------------------- */
+/*                         一键自更新（试用 -v170b1）                            */
+/* -------------------------------------------------------------------------- */
+
+// 机器人用自己的 Cloudflare 令牌把自己部署到 GitHub 最新
+// 发行版：检查更新卡上的按钮触发，部署语义与已验证的外
+// 部部署流程一致（新族 versions 接口建版本、secret 用
+// inherit 钉已部署版本、deployments 切 100%、回读核对
+// 后才算成功）。需要三个绑定：CF_ACCOUNT_ID 与
+// CF_WORKER_ID（plain）、CF_API_TOKEN（secret）；缺任
+// 一即视为未配置，按钮不出现、点到也只回未配置。
+const SELFUPDATE_PREV_KEY = 'selfupdate:prev';
+const SELFUPDATE_PENDING_KEY = 'selfupdate:pending';
+const SELFUPDATE_RUN_KEY = 'selfupdate:run';
+const SELFUPDATE_ASK_KEY = 'selfupdate:ask';
+const SELFUPDATE_SCRIPT_KEY = 'selfupdate:script';
+const SELFUPDATE_ASK_TTL_MS = 5 * 60 * 1000;
+const SELFUPDATE_PENDING_TTL_MS = 10 * 60 * 1000;
+const SELFUPDATE_MAX_CODE_BYTES = 2 * 1024 * 1024;
+const CF_API_BASE = 'https://api.cloudflare.com/client/v4';
+
+function selfUpdateConfigured(env) {
+  return Boolean(
+    String(env.CF_ACCOUNT_ID || '').trim() &&
+    String(env.CF_WORKER_ID || '').trim() &&
+    String(env.CF_API_TOKEN || '').trim()
+  );
+}
+
+async function cfApi(env, method, path, body) {
+  const response = await fetch(CF_API_BASE + path, {
+    method,
+    headers: {
+      Authorization: `Bearer ${env.CF_API_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body:
+      body === undefined
+        ? undefined
+        : JSON.stringify(body),
+    signal: AbortSignal.timeout(20000)
+  });
+
+  let data = null;
+
+  try {
+    data = await response.json();
+  } catch (_) {
+    data = null;
+  }
+
+  if (!response.ok || !data?.success) {
+    const detail =
+      Array.isArray(data?.errors) && data.errors.length
+        ? String(
+            data.errors[0].message ||
+              data.errors[0].code ||
+              ''
+          )
+        : '';
+
+    throw new Error(
+      `Cloudflare API ${response.status}` +
+        (detail ? `：${detail}` : '')
+    );
+  }
+
+  return data.result;
+}
+
+// 脚本名（deployments 与版本详情接口按名寻址）由
+// worker_id 单查得到，查到后按 worker_id 记账缓存；
+// worker_id 变了自动重查。
+async function selfUpdateScriptName(env) {
+  const wid = String(env.CF_WORKER_ID).trim();
+  const cached = await dbConfigGet(
+    SELFUPDATE_SCRIPT_KEY,
+    env
+  );
+
+  if (cached) {
+    try {
+      const parsed = JSON.parse(cached);
+
+      if (parsed?.wid === wid && parsed?.name) {
+        return String(parsed.name);
+      }
+    } catch (_) {
+      // 坏缓存按未缓存处理，下面重查覆盖。
+    }
+  }
+
+  const worker = await cfApi(
+    env,
+    'GET',
+    `/accounts/${env.CF_ACCOUNT_ID}/workers/workers/${wid}`
+  );
+
+  const name = String(worker?.name || '');
+
+  if (!name) {
+    throw new Error('无法从 Cloudflare 读到本 Worker 的脚本名');
+  }
+
+  await dbConfigPut(
+    SELFUPDATE_SCRIPT_KEY,
+    JSON.stringify({ wid, name }),
+    env
+  );
+
+  return name;
+}
+
+async function selfUpdateActiveVersion(env, scriptName) {
+  const result = await cfApi(
+    env,
+    'GET',
+    `/accounts/${env.CF_ACCOUNT_ID}/workers/scripts/${scriptName}/deployments`
+  );
+
+  const versions = result?.deployments?.[0]?.versions || [];
+
+  if (
+    versions.length !== 1 ||
+    Number(versions[0].percentage) !== 100
+  ) {
+    throw new Error('当前部署形态不是单一版本 100%，自更新中止');
+  }
+
+  return String(versions[0].version_id);
+}
+
+async function selfUpdateHealth(env) {
+  const name = await selfUpdateScriptName(env);
+  const activeId = await selfUpdateActiveVersion(env, name);
+
+  return { name, activeId };
+}
+
+async function selfUpdateVersionDetail(env, scriptName, versionId) {
+  const result = await cfApi(
+    env,
+    'GET',
+    `/accounts/${env.CF_ACCOUNT_ID}/workers/scripts/${scriptName}/versions/${versionId}`
+  );
+
+  const bindings = result?.resources?.bindings;
+  const compat =
+    result?.resources?.script_runtime?.compatibility_date;
+
+  if (!Array.isArray(bindings) || !compat) {
+    throw new Error('读不到已部署版本的绑定清单');
+  }
+
+  return { bindings, compat: String(compat) };
+}
+
+// 绑定照抄：明文与 D1 原样带过，每个 secret 一条
+// inherit 钉已部署版本（与外部部署流程同一语义）；
+// 出现没见过的绑定类型宁可中止，不猜。
+function selfUpdateBuildBindings(deployedBindings, deployedId) {
+  const out = [];
+
+  for (const b of deployedBindings) {
+    if (b.type === 'plain_text') {
+      out.push({
+        name: b.name,
+        type: 'plain_text',
+        text: String(b.text ?? '')
+      });
+    } else if (b.type === 'd1') {
+      out.push({
+        name: b.name,
+        type: 'd1',
+        database_id: String(b.database_id)
+      });
+    } else if (b.type === 'secret_text') {
+      out.push({
+        name: b.name,
+        type: 'inherit',
+        version_id: deployedId
+      });
+    } else {
+      throw new Error(
+        `部署版本含未知绑定类型 ${b.type}（${b.name}），自更新中止`
+      );
+    }
+  }
+
+  return out;
+}
+
+function base64EncodeUtf8(text) {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  const CHUNK = 0x8000;
+
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(
+      null,
+      bytes.subarray(i, i + CHUNK)
+    );
+  }
+
+  return btoa(binary);
+}
+
+async function selfUpdateDownloadCode(asset) {
+  const response = await fetch(asset.url, {
+    headers: {
+      Accept: 'application/octet-stream',
+      'User-Agent': 'tgbotd1-self-update'
+    },
+    signal: AbortSignal.timeout(30000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`下载发行版代码失败（HTTP ${response.status}）`);
+  }
+
+  const code = await response.text();
+  const bytes = new TextEncoder().encode(code).length;
+
+  if (bytes < 100 * 1024 || bytes > SELFUPDATE_MAX_CODE_BYTES) {
+    throw new Error(`发行版代码体积异常（${bytes} 字节），已中止`);
+  }
+
+  return code;
+}
+
+// 自更新下载：第一顺位走发行版直链（不经 GitHub
+// API，不受未鉴权 API 的 IP 限流影响）；直链失败才
+// 回退检查更新时经 API 发现的资产地址；缓存资产就
+// 是直链本身（版本经网页跳转发现）时，再现查一次
+// API 资产列表兜底。
+async function selfUpdateDownloadTargetCode(
+  cache,
+  targetTag
+) {
+  const directUrl =
+    `https://github.com/${UPDATE_REPO}` +
+    `/releases/download/${targetTag}/${UPDATE_ASSET_NAME}`;
+
+  let directError = null;
+
+  try {
+    return await selfUpdateDownloadCode({
+      name: UPDATE_ASSET_NAME,
+      url: directUrl
+    });
+  } catch (error) {
+    directError = error;
+  }
+
+  if (
+    cache?.asset?.url &&
+    cache.asset.url !== directUrl
+  ) {
+    return selfUpdateDownloadCode(cache.asset);
+  }
+
+  let release = null;
+
+  try {
+    release = await fetchLatestRelease();
+  } catch (_) {
+    release = null;
+  }
+
+  if (
+    !release ||
+    release.tag !== targetTag ||
+    !release.asset?.url
+  ) {
+    throw directError;
+  }
+
+  return selfUpdateDownloadCode(release.asset);
+}
+
+function selfUpdateCodeVersion(code) {
+  const m = String(code).match(
+    /const BOT_VERSION = '([^']+)'/
+  );
+
+  return m ? m[1] : null;
+}
+
+async function readSelfUpdatePending(env) {
+  const raw = await dbConfigGet(SELFUPDATE_PENDING_KEY, env);
+
+  if (!raw) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    return null;
+  }
+}
+
+async function clearSelfUpdateRun(env) {
+  // 删除顺序固定为 ask → run → pending：pending 是
+  // 接力补结的凭据，必须最后删——先删 pending 会让
+  // 收尾半途被杀时补结失去依据（2026-11-23 卡死事
+  // 故的直接形态：旧顺序三连删只落地第一删，pending
+  // 独缺、run 残留，状态永远悬空且堵死后续更新）。
+  await dbConfigDelete(SELFUPDATE_ASK_KEY, env);
+  await dbConfigDelete(SELFUPDATE_RUN_KEY, env);
+  await dbConfigDelete(SELFUPDATE_PENDING_KEY, env);
+}
+
+// 检查更新卡上的自更新行与按钮可用性：未配置只给一行
+// 说明；已配置做一次令牌只读自检（读本 Worker 的部署
+// 状态），成功才算就绪并按状态给更新/回滚按钮。
+async function selfUpdateCardState(env, cache) {
+  const out = { line: '', canUpdate: false, canRollback: false };
+
+  if (!selfUpdateConfigured(env)) {
+    out.line = '自更新：未配置';
+
+    return out;
+  }
+
+  let health = null;
+
+  try {
+    health = await selfUpdateHealth(env);
+  } catch (_) {
+    health = null;
+  }
+
+  if (!health) {
+    out.line = '自更新：令牌不可用';
+
+    return out;
+  }
+
+  out.line = '自更新：就绪';
+
+  if (
+    cache?.tag &&
+    cache.asset?.url &&
+    compareVersions(cache.tag, BOT_VERSION) > 0
+  ) {
+    out.canUpdate = true;
+  }
+
+  const prev = await dbConfigGet(SELFUPDATE_PREV_KEY, env);
+
+  if (prev && prev !== health.activeId) {
+    out.canRollback = true;
+  }
+
+  return out;
+}
+
+// 确认机制沿革：首版在发起调用内五轮轮询（累计约
+// 9 秒）判成败——2026-11-23 首次真实自更新双机同
+// 栽：新版建成、部署已切 100%，但自访 /api/version
+// 在窗口内始终没返回目标版本号，误判失败回滚。
+// -v171b8 改双腿判定并把窗口放宽到约 90 秒，当天重
+// 试又栽：整个更新跑在 ctx.waitUntil 里，而 Workers
+// 在响应发出后只给 waitUntil 约 30 秒宽限——验证靠
+// 部署腿在宽限内判过、刚迈入成功收尾就被掐断，三
+// 连删只落地第一删，卡面永停「正在验证新版本」。
+// -v172b9 改接力确认：任何单次调用只走一小步并落
+// 盘（pending 承载 stage 与探测进度），切流后由后
+// 续请求逐轮探测接力（见 selfUpdateRelayStep），死
+// 线 = 切换时刻 + CONFIRM_WINDOW，跨线未判过才由
+// 跨线那步回滚。双腿语义不变：端点回目标版本即
+// 过；端点明确回了别的版本是流量未切换的实证，兜
+// 底腿禁行；端点不可达时 deployments 持续报新版
+// 可兜底（回读的历史故障形态是滞后报旧、从未假
+// 报新，持续报新可信）。
+// -v173b10 补强：接力只挂后续请求，闲置即断粮
+// （2026-11-24 实机：切换成功后主人只是看着卡片，
+// 接力一步没再走、确认永不落定）——发起调用改为
+// 在宽限内自跑两步探测、当场落定（见
+// selfUpdateInCallConfirm），接力退为兜底；确认期
+// 文案同步改实，不再承诺「自动完成」。
+const SELFUPDATE_CONFIRM_WINDOW_MS = 150 * 1000;
+
+// 部署确认腿的门槛：deployments 连续读到新版为当前
+// 部署至少 3 轮、且切换后已过至少 15 秒，才允许在端
+// 点不可达时单独判过。
+const SELFUPDATE_VERIFY_FALLBACK_MIN_MS = 15000;
+const SELFUPDATE_VERIFY_FALLBACK_STREAK = 3;
+
+// 切流前阶段的接手门槛：pending 静默超过这个时长，
+// 才认定发起调用已经不在了、由接力步按 stage 续跑。
+const SELFUPDATE_STEP_STALE_MS = 45 * 1000;
+
+// 接力步占用（写在 pending 记录内的 stepClaim）的
+// 有效期：占用的步若中途被杀，过期后下一步可接手。
+const SELFUPDATE_FIN_TTL_MS = 45 * 1000;
+
+// 单轮探测（接力确认的最小步）：读一次 deployments
+// 当前版本 + 自访一次 /api/version，返回两腿的原始
+// 读数。endpointState：'target' 端点应答目标版本
+// 号；'other' 端点明确应答了别的版本号（旧代码还
+// 在服务，流量未切换的实证）；'down' 不可达（非
+// 200、非 JSON、网络失败——自访自身 workers.dev
+// 域名可能根本拿不到应答）。deployments 读失败时
+// readOk 为 false，调用方不得据此下任何结论。
+async function selfUpdateProbeOnce(env, origin, scriptName, newVersionId, targetTag) {
+  let activeId = '';
+  let readOk = false;
+
+  try {
+    activeId = await selfUpdateActiveVersion(env, scriptName);
+    readOk = true;
+  } catch (_) {
+    // 回读失败：本轮部署腿无读数。
+  }
+
+  let endpointState = 'down';
+
+  if (origin) {
+    try {
+      const res = await fetch(`${origin}/api/version`, {
+        signal: AbortSignal.timeout(8000)
+      });
+
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+
+        if (data && typeof data.version === 'string') {
+          endpointState =
+            data.version === targetTag ? 'target' : 'other';
+        }
+      }
+    } catch (_) {
+      // 自访失败按不可达处理。
+    }
+  }
+
+  return { activeId, readOk, endpointState };
+}
+
+async function selfUpdateDeployTo(env, scriptName, versionId, message) {
+  await cfApi(
+    env,
+    'POST',
+    `/accounts/${env.CF_ACCOUNT_ID}/workers/scripts/${scriptName}/deployments`,
+    {
+      strategy: 'percentage',
+      versions: [{ version_id: versionId, percentage: 100 }],
+      annotations: { 'workers/message': message }
+    }
+  );
+}
+
+function makeSelfUpdateSay(env, pending) {
+  return async (text, replyMarkup) => {
+    if (!pending.chatId) {
+      return;
+    }
+
+    const id = await renderMenu(env, {
+      chatId: pending.chatId,
+      messageId: pending.messageId,
+      text,
+      reply_markup: replyMarkup
+    }).catch(() => null);
+
+    if (id) {
+      pending.messageId = id;
+    }
+  };
+}
+
+const SELFUPDATE_BACK_KEYBOARD = {
+  inline_keyboard: [
+    [
+      {
+        text: '⬅️ 返回主菜单',
+        callback_data: 'menu:main'
+      }
+    ]
+  ]
+};
+
+function selfUpdateTerminalError(message) {
+  const error = new Error(message);
+  error.terminal = true;
+
+  return error;
+}
+
+// 终局收尾（顺序是硬规矩）：先把结论标回 pending
+// （收尾半途被杀时，下一步看到 concluded 只补清记
+// 录、不重复审计与通知），再写审计，再通知（优先
+// 编辑原卡，编辑不到才另发一条消息），最后才清理
+// 记录（pending 最后删，见 clearSelfUpdateRun）。
+async function concludeSelfUpdate(env, pending, outcome) {
+  try {
+    pending.concluded = outcome.result;
+
+    await dbConfigPut(
+      SELFUPDATE_PENDING_KEY,
+      JSON.stringify(pending),
+      env
+    );
+  } catch (_) {
+    // 标记失败不阻断收尾本身。
+  }
+
+  await writeAdminAudit(
+    env,
+    pending.adminId || '',
+    outcome.action ||
+      (pending.kind === 'rollback'
+        ? 'self_rollback'
+        : 'self_update'),
+    outcome.target,
+    outcome.result,
+    outcome.detail || ''
+  );
+
+  let delivered = false;
+
+  if (pending.chatId && pending.messageId) {
+    const id = await renderMenu(env, {
+      chatId: pending.chatId,
+      messageId: pending.messageId,
+      text: outcome.cardText,
+      reply_markup: SELFUPDATE_BACK_KEYBOARD
+    }).catch(() => null);
+
+    delivered = Boolean(id);
+  }
+
+  if (!delivered && pending.chatId && outcome.sendText) {
+    await telegramApi(env.BOT_TOKEN, 'sendMessage', {
+      chat_id: pending.chatId,
+      text: outcome.sendText,
+      reply_markup: SYS_TAG_MARKUP
+    }).catch(() => {});
+  }
+
+  await clearSelfUpdateRun(env);
+}
+
+// 部署流水线（发起调用与接力续跑共用）：按 pending
+// 的 stage 从断点继续——下载校验 → 建版本 → 绑定
+// 核对 → 切流量，每完成一步立即落盘。切流完成即
+// 交棒（stage='switched' + switchedAt + deadline），
+// 本函数不做任何等待确认，确认由接力步完成。终局
+// 性错误（发行信息变化、代码版本对不上、绑定异
+// 常）当场收尾判 fail；瞬时错误（网络 / CF API 抖
+// 动）保留 stage 退出，留待下一步重试——含建版本
+// 后响应丢失的情形：重试会多建一个未用版本，无害。
+async function selfUpdateAdvance(env, origin, pending, say) {
+  const touch = async () => {
+    pending.updatedAt = Date.now();
+    pending.exp = Date.now() + SELFUPDATE_PENDING_TTL_MS;
+
+    delete pending.stepClaim;
+
+    await dbConfigPut(
+      SELFUPDATE_PENDING_KEY,
+      JSON.stringify(pending),
+      env
+    );
+  };
+
+  try {
+    if (!pending.newVersionId) {
+      await say('⏳ 正在下载并校验新版代码…');
+
+      const cache = await readUpdateCache(env);
+
+      if (!cache?.asset?.url || cache.tag !== pending.target) {
+        throw selfUpdateTerminalError(
+          '发行版信息已变化，请重新检查更新后再试'
+        );
+      }
+
+      const code = await selfUpdateDownloadTargetCode(
+        cache,
+        pending.target
+      );
+      const codeVersion = selfUpdateCodeVersion(code);
+
+      if (codeVersion !== pending.target) {
+        throw selfUpdateTerminalError(
+          `下载到的代码版本是 ${codeVersion || '未知'}，与目标 ${pending.target} 不一致，已中止`
+        );
+      }
+
+      const name = await selfUpdateScriptName(env);
+      const deployedId = await selfUpdateActiveVersion(env, name);
+      const detail = await selfUpdateVersionDetail(env, name, deployedId);
+
+      let bindings;
+
+      try {
+        bindings = selfUpdateBuildBindings(detail.bindings, deployedId);
+      } catch (error) {
+        throw selfUpdateTerminalError(error.message);
+      }
+
+      await say('⏳ 正在部署新版本…');
+
+      // 先落 prev 与 stage 再建版本、切流量：进程中
+      // 途被回收也有据可查、可回滚、可按 stage 续跑。
+      await dbConfigPut(SELFUPDATE_PREV_KEY, deployedId, env);
+
+      pending.prevVersionId = deployedId;
+      pending.stage = 'deploying';
+
+      await touch();
+
+      const created = await cfApi(
+        env,
+        'POST',
+        `/accounts/${env.CF_ACCOUNT_ID}/workers/workers/${env.CF_WORKER_ID}/versions`,
+        {
+          main_module: 'worker.js',
+          modules: [
+            {
+              name: 'worker.js',
+              content_type: 'application/javascript+module',
+              content_base64: base64EncodeUtf8(code)
+            }
+          ],
+          bindings,
+          compatibility_date: detail.compat,
+          annotations: {
+            'workers/message': `self-update to ${pending.target}`
+          }
+        }
+      );
+
+      const newVersionId = String(created?.id || '');
+
+      if (!newVersionId) {
+        throw new Error('Cloudflare 未返回新版本编号');
+      }
+
+      pending.newVersionId = newVersionId;
+      pending.stage = 'created';
+
+      await touch();
+    }
+
+    if (pending.stage === 'created') {
+      const name = await selfUpdateScriptName(env);
+      const detail = await selfUpdateVersionDetail(
+        env,
+        name,
+        pending.prevVersionId
+      );
+      const createdDetail = await selfUpdateVersionDetail(
+        env,
+        name,
+        pending.newVersionId
+      );
+
+      const expect = {};
+      const got = {};
+
+      for (const b of detail.bindings) {
+        expect[b.name] = b.type;
+      }
+
+      for (const b of createdDetail.bindings) {
+        got[b.name] = b.type;
+      }
+
+      if (
+        JSON.stringify(Object.keys(expect).sort()) !==
+          JSON.stringify(Object.keys(got).sort()) ||
+        Object.keys(expect).some((k) => expect[k] !== got[k])
+      ) {
+        throw selfUpdateTerminalError(
+          '新版本绑定与当前部署不一致，已中止（未切换流量）'
+        );
+      }
+
+      await selfUpdateDeployTo(
+        env,
+        name,
+        pending.newVersionId,
+        `self-update to ${pending.target}`
+      );
+
+      pending.stage = 'switched';
+      pending.switchedAt = Date.now();
+      pending.deadline =
+        pending.switchedAt + SELFUPDATE_CONFIRM_WINDOW_MS;
+      pending.streak = 0;
+      pending.probes = 0;
+
+      await touch();
+
+      await say(
+        `⏳ 已切换到 ${pending.target}，确认中…`
+      );
+    }
+  } catch (error) {
+    if (error?.terminal) {
+      console.error('自更新失败：', error.message);
+
+      await concludeSelfUpdate(env, pending, {
+        target: pending.target,
+        result: 'fail',
+        detail: String(error.message || '').slice(0, 40),
+        cardText:
+          `更新失败：${error.message}\n当前版本未改变。`,
+        sendText:
+          `更新状态：目标 ${pending.target}，更新失败：${error.message}`
+      });
+
+      return;
+    }
+
+    console.error(
+      '自更新流水线瞬时失败（保留 stage，留待接力重试）：',
+      error?.message || error
+    );
+  }
+}
+
+async function runSelfUpdate(env, origin, pending) {
+  const say = makeSelfUpdateSay(env, pending);
+
+  await selfUpdateAdvance(env, origin, pending, say);
+
+  // 交棒后顺手跑一轮接力探测：新版已在服务的常见情
+  // 形下，发起调用内就能当场落定；没落定也无妨，后
+  // 续请求继续接力。
+  await selfUpdateRelayStep(env, origin, false, true);
+
+  // 再在同一条 waitUntil 链内自跑两步探测，尽量当
+  // 场落定（接力断粮的补强，见 selfUpdateInCallConfirm）。
+  await selfUpdateInCallConfirm(env, origin, pending, say);
+}
+
+// 调用内自跑探测的步间延时（毫秒）：两步 [+5s,
+// +11s]——第二步落在切换后约 16 秒，刚好攒满部署
+// 确认腿的 3 轮 streak 并越过其 15 秒门槛，整条链
+// 连同部署流水线仍在 waitUntil 约 30 秒宽限内（留
+// 有余量，不贴上限）。可由 SELFUPDATE_INCALL_DELAYS_MS
+// （逗号分隔的毫秒数）覆盖，口径同 EPHEMERAL_NOTICE_MS。
+const SELFUPDATE_INCALL_DELAYS_MS = [5000, 11000];
+
+function selfUpdateInCallDelays(env) {
+  const parts = String(env?.SELFUPDATE_INCALL_DELAYS_MS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s !== '')
+    .map((s) => Number(s))
+    .filter((n) => Number.isFinite(n) && n >= 0 && n <= 60000);
+
+  return parts.length
+    ? parts.slice(0, 3)
+    : SELFUPDATE_INCALL_DELAYS_MS;
+}
+
+// 失效前预告（-v175b1）：调用内自跑结束仍未落定
+// 时、或发起调用中途被掐断没发成时由后续接力步补
+// 发——给发起更新的管理员会话另发一条独立消息，
+// 把确认截止时刻与逾期后果提前讲明，免得主人对着
+// 「确认中」的卡干等。只发一次：pending.warnedAt
+// 是落盘标记，任何路径发送前先查；已落定、已过死
+// 线（走原失败落定路径）、回滚记录一律不发。发送
+// 失败不落标记，留下一次接力步重试。截止时刻按管
+// 理员侧既有呈现口径（展示时区 + formatTimestamp）。
+async function maybeSendSelfUpdateDeadlineWarn(env) {
+  try {
+    const raw = await dbConfigGet(SELFUPDATE_PENDING_KEY, env);
+
+    if (!raw) {
+      return;
+    }
+
+    let pending = null;
+
+    try {
+      pending = JSON.parse(raw);
+    } catch (_) {
+      pending = null;
+    }
+
+    if (
+      !pending ||
+      pending.concluded ||
+      pending.kind === 'rollback' ||
+      pending.stage !== 'switched' ||
+      pending.warnedAt ||
+      !pending.chatId
+    ) {
+      return;
+    }
+
+    const deadline =
+      Number(pending.deadline) ||
+      (Number(pending.switchedAt) || 0) +
+        SELFUPDATE_CONFIRM_WINDOW_MS;
+
+    if (!deadline || Date.now() >= deadline) {
+      return;
+    }
+
+    const displayTz = await getDisplayTimeZone(env);
+    const deadlineText = formatTimestamp(
+      Math.floor(deadline / 1000),
+      displayTz
+    );
+
+    const sent = await telegramApi(
+      env.BOT_TOKEN,
+      'sendMessage',
+      {
+        chat_id: pending.chatId,
+        text:
+          `⏳ 更新确认尚未完成：已切换到 ${pending.target}，但还没确认新版在岗。` +
+          `若在 ${deadlineText} 前仍未确认，将判定本次更新失败并自动切回上一版。` +
+          '期间给机器人发任意一条消息，或打开「检查更新」，即可完成确认。',
+        reply_markup: SYS_TAG_MARKUP
+      }
+    )
+      .then(() => true)
+      .catch(() => false);
+
+    if (!sent) {
+      return;
+    }
+
+    // 发送后即落盘标记：以刚读到的原文为基做 CAS，
+    // 避免覆盖接力步刚写回的探测进度；CAS 没赢说明
+    // 记录已被别的步更新，重读后仍未标记才补写（保
+    // 留对方的最新进度，只补 warnedAt 一个字段）。
+    const marked = JSON.stringify({
+      ...pending,
+      warnedAt: Date.now()
+    });
+    const won = await dbConfigPutIfValue(
+      SELFUPDATE_PENDING_KEY,
+      raw,
+      marked,
+      env
+    ).catch(() => false);
+
+    if (!won) {
+      const raw2 = await dbConfigGet(
+        SELFUPDATE_PENDING_KEY,
+        env
+      );
+      let latest = null;
+
+      try {
+        latest = raw2 ? JSON.parse(raw2) : null;
+      } catch (_) {
+        latest = null;
+      }
+
+      if (
+        latest &&
+        !latest.concluded &&
+        latest.nonce === pending.nonce &&
+        !latest.warnedAt
+      ) {
+        latest.warnedAt = Date.now();
+
+        await dbConfigPutIfValue(
+          SELFUPDATE_PENDING_KEY,
+          raw2,
+          JSON.stringify(latest),
+          env
+        ).catch(() => {});
+      }
+    }
+  } catch (error) {
+    console.error(
+      '自更新失效前预告异常：',
+      error?.message || error
+    );
+  }
+}
+
+// 自跑主体：每步先回读 pending——记录已清（已落
+// 定）、已标结论、已换了一轮、或还没切到
+// 'switched'，都立即收手；其余步数复用接力步
+// （记录内 CAS 占用、双腿判据、逐步落盘的语义全
+// 不变），任一步落定即由回读守卫退出。自跑途中被
+// 平台掐断也无妨：每步已落盘，pending 与现状一样
+// 可被后续接力续跑。自跑结束仍未落定且仍在已切换
+// 待确认，把卡面换成实话文案：确认不会随时间自动
+// 完成，需要主人后续任意一次互动（给机器人发一条
+// 消息，或打开「检查更新」）触发接力步补完；改卡同
+// 一刻另发一条失效前预告，把确认截止时刻与逾期后
+// 果讲明（见 maybeSendSelfUpdateDeadlineWarn）。
+async function selfUpdateInCallConfirm(env, origin, pending, say) {
+  for (const delay of selfUpdateInCallDelays(env)) {
+    const current = await readSelfUpdatePending(env);
+
+    if (
+      !current ||
+      current.concluded ||
+      current.nonce !== pending.nonce ||
+      current.stage !== 'switched'
+    ) {
+      return;
+    }
+
+    if (delay > 0) {
+      await sleep(delay);
+    }
+
+    await selfUpdateRelayStep(env, origin, false, true);
+  }
+
+  const left = await readSelfUpdatePending(env);
+
+  if (
+    left &&
+    !left.concluded &&
+    left.nonce === pending.nonce &&
+    left.stage === 'switched'
+  ) {
+    await say(
+      `⏳ 已切换到 ${pending.target}，确认尚未完成。\n给机器人发任意一条消息，或打开「检查更新」，即可完成确认。`
+    );
+
+    // 改卡同一刻另发失效前预告：截止时刻与逾期后
+    // 果讲明，只发一次（标记在 pending 记录里）。
+    await maybeSendSelfUpdateDeadlineWarn(env);
+  }
+}
+
+async function runSelfRollback(env, pending) {
+  const chatId = pending.chatId;
+  let messageId = pending.messageId;
+
+  const say = async (text, replyMarkup) => {
+    const id = await renderMenu(env, {
+      chatId,
+      messageId,
+      text,
+      reply_markup: replyMarkup
+    });
+
+    if (id) {
+      messageId = id;
+    }
+  };
+
+  const backKeyboard = {
+    inline_keyboard: [
+      [
+        {
+          text: '⬅️ 返回主菜单',
+          callback_data: 'menu:main'
+        }
+      ]
+    ]
+  };
+
+  try {
+    await say('⏳ 正在回滚到上一版…');
+
+    const name = await selfUpdateScriptName(env);
+    const activeBefore = await selfUpdateActiveVersion(env, name);
+    const targetId = pending.prevVersionId;
+
+    if (!targetId || targetId === activeBefore) {
+      throw new Error('没有可回滚的上一版');
+    }
+
+    await selfUpdateDeployTo(
+      env,
+      name,
+      targetId,
+      'self-update rollback (manual)'
+    );
+
+    const activeAfter = await selfUpdateActiveVersion(
+      env,
+      name
+    ).catch(() => '');
+
+    if (activeAfter !== targetId) {
+      throw new Error('回滚后部署回读未确认');
+    }
+
+    // 把刚换下的版本存为新的 prev，卡片上的回滚钮
+    // 可以再切回去（往返）。
+    await dbConfigPut(SELFUPDATE_PREV_KEY, activeBefore, env);
+
+    await writeAdminAudit(
+      env,
+      pending.adminId,
+      'self_rollback',
+      targetId.slice(0, 8),
+      'ok',
+      `from ${activeBefore.slice(0, 8)}`
+    );
+
+    await say('回滚完成，已切回上一版。', backKeyboard);
+
+    await clearSelfUpdateRun(env);
+  } catch (error) {
+    console.error('自回滚失败：', error?.message || error);
+
+    await writeAdminAudit(
+      env,
+      pending.adminId,
+      'self_rollback',
+      String(pending.prevVersionId || '').slice(0, 8),
+      'fail',
+      String(error?.message || '').slice(0, 40)
+    );
+
+    await say(
+      `回滚失败：${String(error?.message || error)}`,
+      backKeyboard
+    ).catch(() => {});
+
+    await clearSelfUpdateRun(env).catch(() => {});
+  }
+}
+
+// 旧版记录补结（-v172b9 前的 pending 形态：stage 到
+// 'verifying' 为止、没有 switchedAt）：原执行进程已
+// 不在了，按当时实际部署版本补结——只补记与通知，
+// 不做任何切换。语义与旧 maybeFinalize 一致，收尾
+// 顺序改走先审计、再通知、最后清记录。
+async function finalizeLegacySelfUpdate(env, pending) {
+  if (Number(pending.exp) > Date.now()) {
+    return;
+  }
+
+  let conclusion = '结果未确认';
+
+  try {
+    const name = await selfUpdateScriptName(env);
+    const active = await selfUpdateActiveVersion(env, name);
+
+    if (pending.newVersionId && active === pending.newVersionId) {
+      conclusion =
+        pending.kind === 'rollback'
+          ? '回滚其实已经完成'
+          : '更新其实已经完成';
+    } else if (
+      pending.prevVersionId &&
+      active === pending.prevVersionId
+    ) {
+      conclusion =
+        pending.kind === 'rollback'
+          ? '回滚其实已经完成'
+          : '未完成，当前仍在上一版';
+    }
+  } catch (_) {
+    // 读不到部署状态时按未确认补结。
+  }
+
+  await writeAdminAudit(
+    env,
+    pending.adminId || '',
+    pending.kind === 'rollback' ? 'self_rollback' : 'self_update',
+    pending.target ||
+      String(pending.prevVersionId || '').slice(0, 8),
+    'finalized',
+    conclusion
+  );
+
+  if (pending.chatId) {
+    await telegramApi(env.BOT_TOKEN, 'sendMessage', {
+      chat_id: pending.chatId,
+      text:
+        pending.kind === 'rollback'
+          ? `回滚状态补结：${conclusion}。`
+          : `更新状态补结：目标 ${pending.target || ''}，${conclusion}。`,
+      reply_markup: SYS_TAG_MARKUP
+    }).catch(() => {});
+  }
+
+  await clearSelfUpdateRun(env);
+}
+
+// 自愈卡死残留：run 还占着、pending 已不存在、确认
+// （ask）已过期——收尾半途被杀又丢了 pending 的形
+// 态（2026-11-23 实机事故），残留 run 会堵死以后每
+// 次更新/回滚确认，机器人靠自己恢复：留一条
+// finalized 审计并清掉残留。ask 还新鲜时不动（可
+// 能正处在发起更新、pending 尚未落盘的间隙）。
+async function selfHealStuckSelfUpdate(env) {
+  const runRaw = await dbConfigGet(SELFUPDATE_RUN_KEY, env);
+
+  if (!runRaw) {
+    return;
+  }
+
+  const askRaw = await dbConfigGet(SELFUPDATE_ASK_KEY, env);
+  let ask = null;
+
+  try {
+    ask = askRaw ? JSON.parse(askRaw) : null;
+  } catch (_) {
+    ask = null;
+  }
+
+  if (ask && Number(ask.exp) > Date.now()) {
+    return;
+  }
+
+  await writeAdminAudit(
+    env,
+    '',
+    ask?.kind === 'rollback' ? 'self_rollback' : 'self_update',
+    ask?.target || String(ask?.prevVersionId || '').slice(0, 8),
+    'finalized',
+    '清理卡死残留（无进行中记录），结果未确认'
+  );
+
+  await dbConfigDelete(SELFUPDATE_RUN_KEY, env);
+  await dbConfigDelete(SELFUPDATE_ASK_KEY, env);
+}
+
+// 接力确认步（验证阶段）：做一轮探测并把进度写回
+// pending。判过 → 成功收尾；跨过死线仍未判过 →
+// 由本步执行回滚并收尾；部署回读拿不到读数时本步
+// 不下结论（防把 CF API 抖动误判成更新失败）。
+async function selfUpdateProbeStep(env, origin, pending) {
+  const name = await selfUpdateScriptName(env).catch(() => '');
+
+  if (!name) {
+    return;
+  }
+
+  const probe = await selfUpdateProbeOnce(
+    env,
+    origin,
+    name,
+    pending.newVersionId,
+    pending.target
+  );
+  const now = Date.now();
+  const switchedAt = Number(pending.switchedAt) || now;
+  const deadline =
+    Number(pending.deadline) ||
+    switchedAt + SELFUPDATE_CONFIRM_WINDOW_MS;
+  const activeOk =
+    Boolean(pending.newVersionId) &&
+    probe.readOk &&
+    probe.activeId === pending.newVersionId;
+
+  pending.streak = activeOk
+    ? (Number(pending.streak) || 0) + 1
+    : 0;
+  pending.probes = (Number(pending.probes) || 0) + 1;
+  pending.lastEndpoint = probe.endpointState;
+
+  const passed =
+    probe.endpointState === 'target' ||
+    (probe.endpointState !== 'other' &&
+      activeOk &&
+      pending.streak >= SELFUPDATE_VERIFY_FALLBACK_STREAK &&
+      now - switchedAt >= SELFUPDATE_VERIFY_FALLBACK_MIN_MS) ||
+    (now >= deadline &&
+      probe.endpointState !== 'other' &&
+      activeOk);
+
+  if (passed) {
+    await concludeSelfUpdate(env, pending, {
+      target: pending.target,
+      result: 'ok',
+      detail:
+        probe.endpointState === 'target'
+          ? '接力确认通过（版本端点）'
+          : '接力确认通过（部署回读）',
+      cardText: `更新完成，当前版本：${pending.target}。`,
+      sendText: `更新状态：目标 ${pending.target}，更新已完成。`
+    });
+
+    return;
+  }
+
+  if (now >= deadline && probe.readOk) {
+    let rolled = false;
+
+    try {
+      await selfUpdateDeployTo(
+        env,
+        name,
+        pending.prevVersionId,
+        'self-update auto rollback'
+      );
+
+      rolled =
+        (await selfUpdateActiveVersion(env, name).catch(
+          () => ''
+        )) === pending.prevVersionId;
+    } catch (_) {
+      rolled = false;
+    }
+
+    if (rolled) {
+      await concludeSelfUpdate(env, pending, {
+        target: pending.target,
+        result: 'rolled_back',
+        detail: '新版本验证未通过',
+        cardText:
+          '更新失败：新版本验证未通过\n已自动回滚到上一版。',
+        sendText:
+          `更新状态：目标 ${pending.target}，验证未通过，已自动回滚到上一版。`
+      });
+    } else {
+      await concludeSelfUpdate(env, pending, {
+        target: pending.target,
+        result: 'rollback_failed',
+        detail: '新版本验证未通过，自动回滚失败',
+        cardText:
+          '更新失败：新版本验证未通过\n自动回滚也失败，请尽快手动处理。',
+        sendText:
+          `更新状态：目标 ${pending.target}，验证未通过且自动回滚失败，请尽快手动处理。`
+      });
+    }
+
+    return;
+  }
+
+  pending.updatedAt = now;
+  pending.exp = now + SELFUPDATE_PENDING_TTL_MS;
+
+  delete pending.stepClaim;
+
+  await dbConfigPut(
+    SELFUPDATE_PENDING_KEY,
+    JSON.stringify(pending),
+    env
+  );
+}
+
+// 接力确认入口：每个 webhook 请求（尾部 waitUntil
+// 搭载）与打开/刷新检查更新卡时各跑一次。无
+// pending 时顺手自愈卡死残留；有 pending 时先用
+// CAS 在记录内占下本步（stepClaim，带 TTL），保证
+// 并发步只有一个推进、终局只收尾一次。
+async function selfUpdateRelayStep(env, origin, heal = false, inCall = false) {
+  try {
+    const raw = await dbConfigGet(SELFUPDATE_PENDING_KEY, env);
+
+    if (!raw) {
+      // 卡死残留自愈不在每请求热路径上（省一次点读）：
+      // 只在打开检查卡与 1% 搭载时顺带查。
+      if (heal) {
+        await selfHealStuckSelfUpdate(env);
+      }
+
+      return;
+    }
+
+    let pending = null;
+
+    try {
+      pending = JSON.parse(raw);
+    } catch (_) {
+      pending = null;
+    }
+
+    if (!pending || typeof pending !== 'object') {
+      return;
+    }
+
+    if (pending.concluded) {
+      // 收尾半途被杀：结论与审计已落地，只补清记录。
+      await clearSelfUpdateRun(env);
+
+      return;
+    }
+
+    const now = Date.now();
+    const claim = pending.stepClaim;
+
+    if (claim && Number(claim.exp) > now) {
+      return;
+    }
+
+    const mine = {
+      by:
+        now.toString(36) +
+        Math.floor(Math.random() * 1e6).toString(36),
+      exp: now + SELFUPDATE_FIN_TTL_MS
+    };
+    const claimedRaw = JSON.stringify({
+      ...pending,
+      stepClaim: mine
+    });
+    const won = await dbConfigPutIfValue(
+      SELFUPDATE_PENDING_KEY,
+      raw,
+      claimedRaw,
+      env
+    );
+
+    if (!won) {
+      return;
+    }
+
+    pending = JSON.parse(claimedRaw);
+
+    if (
+      pending.kind === 'rollback' ||
+      (!pending.switchedAt && pending.stage === 'verifying')
+    ) {
+      await finalizeLegacySelfUpdate(env, pending);
+
+      return;
+    }
+
+    const stage = pending.stage || '';
+
+    if (stage === 'switched' || stage === 'verifying') {
+      await selfUpdateProbeStep(env, origin, pending);
+
+      // 失效前预告补发：发起调用若中途被掐断、自跑
+      // 收尾没来得及发，后续接力步在本步探测后补上
+      // （已落定/已过死线时助手自会收手）。调用内自
+      // 跑路径不走这里：由自跑收尾在改卡同一刻发。
+      if (!inCall) {
+        await maybeSendSelfUpdateDeadlineWarn(env);
+      }
+
+      return;
+    }
+
+    // 切流前阶段：发起调用可能还在跑，只接手已静默
+    // 超过阈值的记录（按 stage 续跑，不重复建版）。
+    if (
+      now - Number(pending.updatedAt || 0) <=
+      SELFUPDATE_STEP_STALE_MS
+    ) {
+      const released = { ...pending };
+
+      delete released.stepClaim;
+
+      await dbConfigPutIfValue(
+        SELFUPDATE_PENDING_KEY,
+        claimedRaw,
+        JSON.stringify(released),
+        env
+      ).catch(() => {});
+
+      return;
+    }
+
+    const say = makeSelfUpdateSay(env, pending);
+
+    await selfUpdateAdvance(env, origin, pending, say);
+  } catch (error) {
+    console.error(
+      '自更新接力确认异常：',
+      error?.message || error
+    );
+  }
+}
+
+async function handleSelfUpdateCallback(callbackQuery, env, origin = '', ctx = null) {
+  const senderId = String(callbackQuery.from.id);
+  const callbackId = callbackQuery.id;
+  const chatId = String(
+    callbackQuery.message?.chat?.id || senderId
+  );
+  const messageId = callbackQuery.message?.message_id || 0;
+  const data = String(callbackQuery.data || '');
+
+  if (!isPrimaryAdmin(senderId, env)) {
+    await answerCallback(
+      callbackId,
+      env,
+      '⚠️ 仅主管理员可执行此操作。',
+      true
+    );
+
+    return;
+  }
+
+  if (!selfUpdateConfigured(env)) {
+    await answerCallback(
+      callbackId,
+      env,
+      '⚠️ 自更新未配置。',
+      true
+    );
+
+    return;
+  }
+
+  if (data === 'selfupd:cancel') {
+    await answerCallback(callbackId, env);
+    await dbConfigDelete(SELFUPDATE_ASK_KEY, env);
+    await handleUpdateCheckCallback(callbackQuery, env, origin);
+
+    return;
+  }
+
+  if (data === 'selfupd:ask' || data === 'selfupd:rbask') {
+    const isRollback = data === 'selfupd:rbask';
+    let target = '';
+    let releaseName = '';
+    let prevId = '';
+
+    if (isRollback) {
+      prevId =
+        (await dbConfigGet(SELFUPDATE_PREV_KEY, env)) || '';
+
+      const health = await selfUpdateHealth(env).catch(
+        () => null
+      );
+
+      if (!prevId || !health || prevId === health.activeId) {
+        await answerCallback(
+          callbackId,
+          env,
+          '⚠️ 当前没有可回滚的上一版。',
+          true
+        );
+
+        return;
+      }
+    } else {
+      const cache = await readUpdateCache(env);
+
+      if (
+        !cache?.tag ||
+        compareVersions(cache.tag, BOT_VERSION) <= 0 ||
+        !cache.asset?.url
+      ) {
+        await answerCallback(
+          callbackId,
+          env,
+          '⚠️ 当前没有可更新的新版本。',
+          true
+        );
+
+        return;
+      }
+
+      target = cache.tag;
+      releaseName = cache.name || cache.tag;
+    }
+
+    const nonce =
+      Date.now().toString(36) +
+      Math.floor(Math.random() * 1e6).toString(36);
+
+    await dbConfigPut(
+      SELFUPDATE_ASK_KEY,
+      JSON.stringify({
+        nonce,
+        kind: isRollback ? 'rollback' : 'update',
+        target,
+        name: releaseName,
+        prevVersionId: prevId,
+        exp: Date.now() + SELFUPDATE_ASK_TTL_MS
+      }),
+      env
+    );
+
+    await answerCallback(callbackId, env);
+
+    await renderMenu(env, {
+      chatId,
+      messageId,
+      text: isRollback
+        ? '确认回滚到上一版？\n回滚后当前版本会被换下，之后仍可再切回。'
+        : `确认更新？\n当前版本：${BOT_VERSION}\n目标版本：${target}（${escapeHtml(releaseName)}）\n更新过程会自动校验与验证，失败会自动回滚。`,
+      reply_markup: {
+        inline_keyboard: [
+          [
+            {
+              text: isRollback ? '↩️ 确认回滚' : '🆙 确认更新',
+              callback_data: `${isRollback ? 'selfupd:rbgo' : 'selfupd:go'}:${nonce}`
+            },
+            {
+              text: '取消',
+              callback_data: 'selfupd:cancel'
+            }
+          ]
+        ]
+      }
+    });
+
+    return;
+  }
+
+  if (
+    data.startsWith('selfupd:go:') ||
+    data.startsWith('selfupd:rbgo:')
+  ) {
+    const isRollback = data.startsWith('selfupd:rbgo:');
+    const nonce = data.split(':')[2] || '';
+    const askRaw = await dbConfigGet(SELFUPDATE_ASK_KEY, env);
+    let ask = null;
+
+    try {
+      ask = askRaw ? JSON.parse(askRaw) : null;
+    } catch (_) {
+      ask = null;
+    }
+
+    if (
+      !ask ||
+      ask.nonce !== nonce ||
+      Number(ask.exp) <= Date.now() ||
+      ask.kind !== (isRollback ? 'rollback' : 'update')
+    ) {
+      await answerCallback(
+        callbackId,
+        env,
+        '⚠️ 这条确认已失效，请重新打开检查更新。',
+        true
+      );
+
+      return;
+    }
+
+    // 已有进行中的自更新记录（接力确认期含在内）时
+    // 不许再发起，与下面的 run 占用双保险。
+    const existingPending = await readSelfUpdatePending(env);
+
+    if (existingPending) {
+      await answerCallback(
+        callbackId,
+        env,
+        '⚠️ 已在执行中，请勿重复点击。',
+        true
+      );
+
+      return;
+    }
+
+    // 并发防双跑：确认的 nonce 做原子占用——同一条确
+    // 认被双击或并发投递时只有第一个占得上（与 /clear
+    // 的 clearrun 同法）；运行结束（或超期补结）时释放。
+    const claimed = await dbConfigClaim(
+      SELFUPDATE_RUN_KEY,
+      ask.nonce,
+      env
+    );
+
+    if (!claimed) {
+      await answerCallback(
+        callbackId,
+        env,
+        '⚠️ 已在执行中，请勿重复点击。',
+        true
+      );
+
+      return;
+    }
+
+    const pending = {
+      nonce: ask.nonce,
+      kind: ask.kind,
+      target: ask.target || '',
+      name: ask.name || '',
+      prevVersionId: ask.prevVersionId || '',
+      newVersionId: '',
+      adminId: senderId,
+      chatId,
+      messageId,
+      stage: 'starting',
+      updatedAt: Date.now(),
+      exp: Date.now() + SELFUPDATE_PENDING_TTL_MS
+    };
+
+    await dbConfigPut(
+      SELFUPDATE_PENDING_KEY,
+      JSON.stringify(pending),
+      env
+    );
+
+    await answerCallback(
+      callbackId,
+      env,
+      isRollback ? '正在回滚…' : '正在更新…'
+    );
+
+    const run = isRollback
+      ? runSelfRollback(env, pending)
+      : runSelfUpdate(env, origin, pending);
+
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(run);
+    } else {
+      await run;
+    }
+
+    return;
+  }
+
+  await answerCallback(callbackId, env);
+}
+
+/* -------------------------------------------------------------------------- */
 /*                         网页版访客列表（改版新增）                           */
 /* -------------------------------------------------------------------------- */
 
 const USERLIST_LINK_TTL_MS = 10 * 60 * 1000;
+
+// 主小程序会话（/app 外壳 + /api/app-auth 验签后签发）：
+// 会话有效期 6 小时（每次打开小程序都重新验 initData
+// 换新会话，长短不敏感，取数小时级即可）。会话签名带
+// app. 前缀与链接签名分流——链接签名是纯 hex，不含 '.'
+// 与 'p'，不可能撞前缀；checkUserListAuth 见前缀走会话
+// 校验、其余走原链接校验，旧路径行为逐字不变。
+const APP_SESSION_TTL_MS = 6 * 60 * 60 * 1000;
+const APP_SESSION_SIG_PREFIX = 'app.';
 
 // 签名链接按用途分权：访客列表（usrlist）/ 网页管理台（panel）/
 // 新手引导（guide）三套签名互不通用——只读性质的引导链接
@@ -13911,15 +16616,176 @@ function panelScopeForPath(path) {
 // 单独让某一类链接立即失效。epoch 掺入签名载荷——吊销
 // 即代次 +1，旧链接的签名随即对不上、验签失败。验证
 // 链接与通行证不掺 epoch，不受吊销影响。
-async function getLinkEpoch(env, scope) {
-  const raw = await dbConfigGet(
-    `linkepoch:${scope}`,
-    env
+const LINK_EPOCH_SCOPES = ['usrlist', 'panel', 'guide'];
+
+// 鉴权存储不可用标记错误：epoch 读取遇 D1 异常时抛
+// 出，由 fetch 的网页路由层据此回受控 503（API 给
+// JSON、页面给友好错误页），不再直穿成未捕获 500
+// （第十一轮审计中 4）。其余异常不带此标记、照旧上抛。
+function authStoreUnavailableError(cause) {
+  const error = new Error('auth store unavailable');
+
+  error.code = 'AUTH_STORE_UNAVAILABLE';
+  error.cause = cause;
+
+  return error;
+}
+
+function authStoreUnavailableResponse(pathname) {
+  if (String(pathname || '').startsWith('/api/')) {
+    return Response.json(
+      { ok: false, error: 'unavailable' },
+      { status: 503 }
+    );
+  }
+
+  return new Response(
+    '<!doctype html><meta charset="utf-8">' +
+    '<p style="font-family:sans-serif;padding:24px">' +
+    '服务暂时不可用，请稍后重试。' +
+    '</p>',
+    {
+      status: 503,
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff'
+      }
+    }
   );
+}
 
-  const n = Number(raw);
+// epoch 行值解析：行不存在 = 0（合法初始态）；行在但
+// 值不是非负整数字符串 = 数据损坏，返回 null（不可
+// 信）。唯一写入方（吊销）只写 String(整数)，其余形
+// 态一律按损坏处理（第十一轮审计低 6 的 fail-closed
+// 口径，鉴权侧据 corrupt 集合拒绝）。
+function parseLinkEpochValue(raw) {
+  if (raw == null) {
+    return 0;
+  }
 
-  return Number.isInteger(n) && n > 0 ? n : 0;
+  const text = String(raw).trim();
+
+  if (!/^\d{1,15}$/.test(text)) {
+    return null;
+  }
+
+  const n = Number(text);
+
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+// epoch 状态按请求备忘（挂法同请求级访客行缓存）：
+// 三个 scope 一条查询取齐（低 10），同一请求内后续
+// 读取零成本；吊销写后由吊销 handler 清备忘防读到
+// 吊销前的值。D1 读失败抛 AUTH_STORE_UNAVAILABLE。
+function linkEpochCache(env) {
+  const cache = env?.__linkEpochCache;
+
+  return cache instanceof Map ? cache : null;
+}
+
+async function loadLinkEpochState(env) {
+  const cache = linkEpochCache(env);
+
+  if (cache?.has('state')) {
+    return cache.get('state');
+  }
+
+  let result;
+
+  try {
+    result = await env.TG_BOT_DB.prepare(
+      'SELECT key, value FROM config WHERE key IN (?, ?, ?)'
+    )
+      .bind(
+        ...LINK_EPOCH_SCOPES.map(
+          (scope) => `linkepoch:${scope}`
+        )
+      )
+      .all();
+  } catch (error) {
+    throw authStoreUnavailableError(error);
+  }
+
+  const epochs = new Map();
+  const corrupt = new Set();
+  const seen = new Set();
+
+  for (const row of result?.results || []) {
+    const scope = String(row.key || '').slice(
+      'linkepoch:'.length
+    );
+
+    if (!LINK_EPOCH_SCOPES.includes(scope)) {
+      continue;
+    }
+
+    seen.add(scope);
+
+    const parsed = parseLinkEpochValue(row.value);
+
+    if (parsed == null) {
+      corrupt.add(scope);
+      epochs.set(scope, 0);
+    } else {
+      epochs.set(scope, parsed);
+    }
+  }
+
+  for (const scope of LINK_EPOCH_SCOPES) {
+    if (!seen.has(scope)) {
+      epochs.set(scope, 0);
+    }
+  }
+
+  const state = { epochs, corrupt };
+
+  if (cache) {
+    cache.set('state', state);
+  }
+
+  return state;
+}
+
+// epoch 行损坏的节流告警（每 scope 每小时至多一条，
+// config 时间戳节流，与既有 alertat 口径一致）：损坏
+// 意味着吊销状态不可信、鉴权侧已按拒绝处理，告警是
+// 给管理员留的修复线索。
+async function alertLinkEpochCorrupt(env, scope) {
+  try {
+    const key = `alertat:linkepoch:${scope}`;
+
+    const last = Number(
+      (await dbConfigGet(key, env)) || 0
+    );
+
+    if (Date.now() - last < 60 * 60 * 1000) {
+      return;
+    }
+
+    await dbConfigPut(key, String(Date.now()), env);
+
+    await notifyPrimaryAdmins(
+      env,
+      '⚠️ 链接吊销代次数据损坏（' + scope +
+      '）：相关网页入口已按鉴权失败处理，吊销状态' +
+      '可能已失效。请检查配置项 linkepoch:' + scope +
+      ' 并重新执行一次吊销以修复。'
+    );
+  } catch (error) {
+    console.error(
+      '发送 epoch 损坏告警失败：',
+      error?.message || error
+    );
+  }
+}
+
+async function getLinkEpoch(env, scope) {
+  const state = await loadLinkEpochState(env);
+
+  return state.epochs.get(scope) ?? 0;
 }
 
 async function buildSignedPanelUrl(
@@ -13981,15 +16847,46 @@ async function checkUserListAuth(
   const exp = Number(expRaw);
   const now = Date.now();
 
-  if (
-    !Number.isFinite(exp) ||
-    exp <= now ||
-    exp > now + USERLIST_LINK_TTL_MS + 60 * 1000
-  ) {
+  if (!Number.isFinite(exp) || exp <= now) {
     return null;
   }
 
-  const epoch = await getLinkEpoch(env, scope);
+  // 小程序会话凭据（签名带 app. 前缀）：自带有效期上
+  // 限与三用途 epoch 绑定，细则见 checkAppSessionAuth；
+  // 通过即按主管理员凭据放行（三页页面、GET 查询串与
+  // POST body 三种传参最终都收口到本函数）。不带前缀
+  // 的一律继续走下方原链接校验，逐字不变。
+  if (
+    String(signature || '').startsWith(
+      APP_SESSION_SIG_PREFIX
+    )
+  ) {
+    return (await checkAppSessionAuth(
+      id,
+      exp,
+      String(signature),
+      env
+    ))
+      ? id
+      : null;
+  }
+
+  if (exp > now + USERLIST_LINK_TTL_MS + 60 * 1000) {
+    return null;
+  }
+
+  const epochState = await loadLinkEpochState(env);
+
+  // epoch 行损坏 = 吊销状态不可信：fail-closed 拒绝
+  // 并留节流告警，不再把坏值归一成 0 放行旧凭据
+  // （第十一轮审计低 6）。
+  if (epochState.corrupt.has(scope)) {
+    await alertLinkEpochCorrupt(env, scope);
+
+    return null;
+  }
+
+  const epoch = epochState.epochs.get(scope) ?? 0;
 
   const expected = await hmacSha256Hex(
     linkSecret(env),
@@ -14010,6 +16907,108 @@ async function checkUserListAuth(
   }
 
   return id;
+}
+
+// 小程序会话凭据校验：exp 须落在会话有效期窗口内；
+// 凭据自带签发时三页全部用途的 epoch 三元组（明文携
+// 带、被签名覆盖，改一字签名即对不上）——先在本地验
+// 格式与 HMAC（零 D1，伪造凭据到此为止，第十一轮审
+// 计低 9），通过后才读当前 epoch 做吊销核对：任一
+// 用途在管理台被「吊销链接」都会连带让全部小程序会
+// 话失效（吊销后重新打开小程序验签换新会话即可）。
+// 签名与链接共用 linkSecret，载荷另带 app: 域分
+// 隔，链接签名无法挪作会话签名（且会话签名带 app.
+// 前缀先行分流）。
+async function checkAppSessionAuth(id, exp, signature, env) {
+  const now = Date.now();
+
+  if (
+    !Number.isFinite(exp) ||
+    exp <= now ||
+    exp > now + APP_SESSION_TTL_MS + 60 * 1000
+  ) {
+    return false;
+  }
+
+  const match =
+    /^app\.(\d{1,15})\.(\d{1,15})\.(\d{1,15})\.([0-9a-f]{64})$/.exec(
+      String(signature || '')
+    );
+
+  if (!match) {
+    return false;
+  }
+
+  const carried = [
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3])
+  ];
+
+  const expected =
+    APP_SESSION_SIG_PREFIX +
+    carried.join('.') +
+    '.' +
+    (await hmacSha256Hex(
+      linkSecret(env),
+      `app:${id}:${exp}:${carried.join('.')}`
+    ));
+
+  if (!timingSafeEqualString(expected, String(signature))) {
+    return false;
+  }
+
+  if (!isPrimaryAdmin(id, env)) {
+    return false;
+  }
+
+  // 吊销核对段：三 scope 当前 epoch（一条批量查询、
+  // 按请求备忘）；与签发值不符即已吊销，数据损坏同
+  // 样拒（fail-closed）并留节流告警。
+  const state = await loadLinkEpochState(env);
+
+  for (let i = 0; i < LINK_EPOCH_SCOPES.length; i += 1) {
+    const scope = LINK_EPOCH_SCOPES[i];
+
+    if (state.corrupt.has(scope)) {
+      await alertLinkEpochCorrupt(env, scope);
+
+      return false;
+    }
+
+    if (state.epochs.get(scope) !== carried[i]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// 为已验明身份的主管理员签发小程序会话凭据：返回的
+// { u, e, s } 与签名链接同名同位，三页与数据 API 既有
+// 的传参方式（GET 查询串 / POST body）原样复用。签
+// 名串自带 epoch 三元组（app.<e1>.<e2>.<e3>.<签名>），
+// 校验侧先本地验签、后读库核对吊销（见
+// checkAppSessionAuth）。
+async function mintAppSession(adminId, env) {
+  const exp = Date.now() + APP_SESSION_TTL_MS;
+
+  const state = await loadLinkEpochState(env);
+
+  const triple = LINK_EPOCH_SCOPES
+    .map((scope) => state.epochs.get(scope) ?? 0)
+    .join('.');
+
+  const signature =
+    APP_SESSION_SIG_PREFIX +
+    triple +
+    '.' +
+    (await hmacSha256Hex(
+      linkSecret(env),
+      `app:${adminId}:${exp}:${triple}`
+    ));
+
+  return { u: String(adminId), e: exp, s: signature };
 }
 
 async function panelQueryAdminId(
@@ -14444,10 +17443,27 @@ async function signedPageResponse(
     await panelQueryAdminId(request, env, scope);
 
   if (!adminId) {
+    // 带 app. 前缀凭据来的请求是小程序会话失效
+    // （第十一轮修复批 B 中 1）：文案改指小程序的
+    // 自救路径，不再让用户去找小程序里不存在的主
+    // 菜单；链接模式文案逐字不变。
+    let shownText = expiredText;
+
+    try {
+      const sParam0 =
+        new URL(request.url).searchParams.get('s') || '';
+
+      if (sParam0.startsWith(APP_SESSION_SIG_PREFIX)) {
+        shownText =
+          '会话已失效，请关闭小程序后重新打开，' +
+          '或点小程序顶部的「重新进入」。';
+      }
+    } catch (_) {}
+
     return new Response(
       '<!doctype html><meta charset="utf-8">' +
       '<p style="font-family:sans-serif;padding:24px">' +
-      expiredText +
+      shownText +
       '</p>',
       {
         status: 403,
@@ -14462,8 +17478,26 @@ async function signedPageResponse(
 
   const pageCtx = {
     botUsername: '',
-    auditDegraded: false
+    auditDegraded: false,
+    appMode: false
   };
+
+  // 小程序会话打开的页面不挂链接过期横幅：会话凭据
+  // 6 小时、每次打开小程序都重新验签换新，没有「链
+  // 接即将过期」的概念。识别只看验签已通过前提下的
+  // 签名形态——带 app. 前缀者必为会话凭据（链接签名
+  // 是纯 hex，不可能带前缀）；横幅脚本本体与链接路
+  // 径零改动。
+  try {
+    const sParam =
+      new URL(request.url).searchParams.get('s') || '';
+
+    pageCtx.appMode = sParam.startsWith(
+      APP_SESSION_SIG_PREFIX
+    );
+  } catch (_) {
+    pageCtx.appMode = false;
+  }
 
   try {
     const cached = String(
@@ -15124,6 +18158,34 @@ async function handleUserListApi(request, env) {
     }
   }
 
+  // 本页访客的被屏蔽（对方拉黑机器人）标志：与通行证
+  // 同款批量 IN 查 config 精确键，值 '1' 才算（与筛选 /
+  // 统计共用同一记账口径）。列表页据此不给被屏蔽者
+  // 渲染注定送达不了的通行证按钮。
+  const botBlockedIds = new Set();
+
+  const bbKeys = rows.map(
+    (user) => `botblocked:${user.user_id}`
+  );
+
+  if (bbKeys.length) {
+    const bbResult = await env.TG_BOT_DB.prepare(
+      'SELECT key, value FROM config WHERE key IN (' +
+        bbKeys.map(() => '?').join(',') +
+        ')'
+    )
+      .bind(...bbKeys)
+      .all();
+
+    for (const row of bbResult?.results || []) {
+      if (String(row.value) === '1') {
+        botBlockedIds.add(
+          String(row.key).slice('botblocked:'.length)
+        );
+      }
+    }
+  }
+
   const users = rows.map((user) => {
     const info = parseUserInfoForList(user);
 
@@ -15143,6 +18205,7 @@ async function handleUserListApi(request, env) {
       note: user.admin_note || '',
       passExp:
         passExpById.get(String(user.user_id)) || 0,
+      botblocked: botBlockedIds.has(String(user.user_id)),
       trusted: Boolean(user.is_trusted),
       exempt: Boolean(user.relay_exempt)
     };
@@ -15645,6 +18708,7 @@ function buildGuidePage(pageCtx = {}) {
     <h2>🚀 开始使用</h2>
     <ol>
       <li><b class=\"k\">打开主菜单：</b>在机器人私聊里发送 <code>/start</code>，网页管理台、访客列表和这本引导都在这里。菜单只留最新一份：再发一次 /start，上一次的 /start 和旧菜单会被自动删掉，不会在聊天里堆积（若隔了超过 48 小时才回来，旧菜单已过 Telegram 的删除期限、删不掉，会留在那里，手动删一下即可）；留下的这条 /start 点一下就能再发，网页链接过期时靠它刷新最方便。</li>
+      <li><b class=\"k\">（可选）装上主小程序入口：</b>在 BotFather 里发送 <code>/mybots</code> → 选你的机器人 → Bot Settings → Main App，把地址填成 <code>https://<你的 Worker 域名>/app</code>（域名换成你自己 Worker 的）。填好之后，就能从聊天列表或机器人资料页点「打开」直接进入小程序：访客列表、管理台和这本引导是同一个小程序里的三个页签，点顶部页签切换。在小程序里切换页签时，如果当前页有还没保存的修改，会先弹确认，确认后才切换，不会悄悄丢掉。注意别把两种打开方式的有效期混为一谈：从主菜单打开的是 10 分钟有效的签名链接；小程序用的是独立会话（约 6 小时、到期前自动续期），万一提示失效，关掉小程序重新打开、或点小程序顶部的「重新进入」即可。</li>
       <li><b class=\"k\">先定验证方式：</b>进「网页管理台 → 基础配置」，选一种验证方式（推荐 Turnstile，访客点一下就通过），顺便把欢迎消息改成你想在访客验证成功时对他说的话（验证成功时发给他，就是「🎉 验证成功」那条）。</li>
       <li><b class=\"k\">把机器人发给访客：</b>访客打开私聊、完成验证之后给你发消息，你的群里就会自动多出一个以他名字命名的话题。</li>
       <li><b class=\"k\">在话题里直接回复：</b>不需要任何额外设置，在他的话题里打字、发图，就是发给他本人。</li>
@@ -15663,7 +18727,7 @@ function buildGuidePage(pageCtx = {}) {
       <li><b class=\"k\">让某人重新验证：</b>打开他的话题，发送 <code>/reverify</code>，他下一次发消息前要重新过一遍验证。</li>
       <li><b class=\"k\">自己先试一遍：</b>私聊发送 <code>/testverify</code> 会拿到一个测试验证链接，点开能看到访客眼中的验证页长什么样；测试模式只是看看样子，不会真的放行或记录任何人。</li>
       <li><b class=\"k\">🎫 一次性通行证（救济通道）：</b>个别访客怎么也过不了验证（比如网络连不上验证服务）时，在访客列表里他那一行点「🎫 通行证」，机器人会私聊发给他一条带通行证链接的消息（默认 30 分钟内有效，有效期可在管理台「基础配置」里改），他点开链接、在确认页点一下即通过验证。通行证链接必须本人点开才有效，转发给别人没用，用过即作废；不依赖 Turnstile 配置，没配密钥也能发。</li>
-      <li><b class=\"k\">🤝 信任：</b>熟人可以免掉验证：在访客列表他那一行点「🤝 信任」，或在他话题的资料卡上点「设为信任」，他立即通过验证（会收到欢迎消息，就是验证成功时发的那句问候）。信任只有一个开关，开启后一并免验证、免转发限流、免类型过滤、免超时清理（删档版与温和版都免）；屏蔽关键词与关键词自动封禁也一并豁免——他发的话、改的话带着关键词也照常送达、不计数。点「取消信任」收回。注意：对他「重置验证」或在话题里发 /reverify 会连信任一起撤销；被封禁的人要先解封才能设信任；资料卡上的信任按钮只有主管理员能操作。</li>
+      <li><b class=\"k\">🤝 信任：</b>熟人可以免掉验证：在访客列表他那一行点「🤝 信任」，或在他话题的资料卡上点「设为信任」，他立即通过验证（会收到欢迎消息，就是验证成功时发的那句问候）。信任只有一个开关，开启后一并免验证、免转发限流、免类型过滤、免超时清理（删档版与温和版都免）；屏蔽关键词与关键词自动拉黑也一并豁免——他发的话、改的话带着关键词也照常送达、不计数。点「取消信任」收回。注意：对他「重置验证」或在话题里发 /reverify 会连信任一起撤销；已拉黑的人要先除黑才能设信任；资料卡上的信任按钮只有主管理员能操作。</li>
       <li><b class=\"k\">验证消息会自己清理：</b>验证提示、通行证和「🎉 验证成功」（即欢迎消息）这类流程消息，用完后会被机器人自动删掉，不在访客对话里堆积：反复索要验证只留最新一条提示；访客自己发的那条 /start，机器人在应答时就顺手删掉，私聊里不留这条命令消息；通过验证时提示会一并清掉，成功提示在他发出第一条消息、刚进入处理时就清掉（那条消息就算被关键词、类型过滤或限流拦下也照清）；过期没用的通行证会在他下次来发消息时清扫。</li>
     </ul>
   </section>
@@ -15671,14 +18735,14 @@ function buildGuidePage(pageCtx = {}) {
   <section id=\"g-chat\">
     <h2>💬 接待日常</h2>
     <ul>
-      <li><b class=\"k\">资料卡：</b>每个话题顶部都钉着访客的资料卡（名字、ID、状态、你的备注）。卡片不见了就在话题里发 <code>/card</code> 重新生成；卡片上的按钮可以直接屏蔽 / 解除屏蔽、设为信任、刷新。</li>
+      <li><b class=\"k\">资料卡：</b>每个话题顶部都钉着访客的资料卡（名字、ID、状态、你的备注）。卡片不见了就在话题里发 <code>/card</code> 重新生成；卡片上的按钮可以直接拉黑 / 除黑、设为信任、刷新。</li>
       <li><b class=\"k\">引用回复会跟着走：</b>你在话题里引用某条消息再回复，访客那边看到的也是引用着他原话的回复；访客引用着回复你时同理，连他框选一小段文字的「部分引用」都会原样带过去。</li>
       <li><b class=\"k\">改错字会同步：</b>直接编辑你已发送的消息，对方那边会同步改好，被改好的那条消息下方会出现一颗「✍🏼已编辑」标记按钮（点它不会有任何反应，只是标记）。Telegram 不给机器人提供官方的「已编辑」标记，这颗按钮就是补这个用的；它和普通聊天里的编辑一样安静——不会有新消息、不会弹窗提醒，没留意的话可能根本发现不了对方改过。访客编辑他的消息时，你这边也一样。这是写死的固定行为：两个方向的编辑都会自动附上标记，管理台里没有它的开关。只有原地改不动的极少数情况例外（比如转发配对已过期被清理、原地修改被拒绝）：这时机器人会以「回复旧副本」的形式补发一条只含新内容的消息，下方照样附「✍🏼已编辑」标记，原来的副本保留不动——这种时候才会多出一条新消息，顺着回复关系就能对上是哪条被改了。</li>
-      <li><b class=\"k\">自动消息带「系统提示」牌：</b>机器人自动发出的提示消息（欢迎消息、验证提示、自动回复、熔断期间的回复、拉黑 / 解封通知这类），只要本身没有功能按钮，下方都会带一颗「系统提示」按钮，用来和真人发送的消息区分，点它不会有任何动作；验证按钮、通行证、资料卡、主菜单这些本来就带按钮的消息不再另加；主菜单有个例外：按钮被全部关掉后，菜单没了按钮，就会带上这颗牌子。消息被原地改写时牌子也在，靠改写出现的报告也会补上——比如熔断恢复后，「请稍后再试」会原地改成「✅ 服务已恢复」，下方的「系统提示」照样保留；/clear 的确认卡点下后会原地改写成进度与结果报告，下方同样带这颗牌子。</li>
+      <li><b class=\"k\">自动消息带「系统提示」牌：</b>机器人自动发出的提示消息（欢迎消息、验证提示、自动回复、熔断期间的回复、拉黑提醒、拉黑 / 除黑通知这类），只要本身没有功能按钮，下方都会带一颗「系统提示」按钮，用来和真人发送的消息区分，点它不会有任何动作；验证按钮、通行证、资料卡、主菜单这些本来就带按钮的消息不再另加；主菜单有个例外：按钮被全部关掉后，菜单没了按钮，就会带上这颗牌子。消息被原地改写时牌子也在，靠改写出现的报告也会补上——比如熔断恢复后，「请稍后再试」会原地改成「✅ 服务已恢复」，下方的「系统提示」照样保留；/clear 的确认卡点下后会原地改写成进度与结果报告，下方同样带这颗牌子。</li>
       <li><b class=\"k\">删消息两边一起删：</b>在话题里回复选中要删的那条消息，再发 <code>/delete</code>，两边同时删除。注意：访客私聊那边的原消息只能删 48 小时以内的，超了删不掉时会在话题里留一行说明。</li>
       <li><b class=\"k\">整段对话清空：</b>在话题里发 <code>/clear</code> 并点确认，会把这个话题里的转发副本和访客私聊里的聊天副本成批删掉，欢迎消息、验证卡这类机器人单独记账的流程消息、还有熔断期间发出的回复卡也一并删掉（访客发的那条 /start 在机器人应答时就已删掉，不会留到清空时才发现删不掉），话题本身保留、之后还能接着聊；48 小时前的私聊消息删不掉，清完会在话题里报告删了多少、多少删不掉。这个操作只有主管理员能做，协管员发命令或点确认都会被拦下。</li>
       <li><b class=\"k\">表情回应会同步：</b>你给某条消息贴的 emoji，对方那边也会贴上（会显示成机器人贴的，因为 Telegram 只允许机器人以自己的名义贴）。</li>
-      <li><b class=\"k\">拉黑有提醒：</b>访客把机器人拉黑时，他的话题里会出现 🚫 提醒；他取消拉黑时有 ✅ 提醒，不用你去猜他还在不在；发出 ✅ 提醒的同时，之前那条 🚫 提醒会被一并删掉，话题里只留最新状态。</li>
+      <li><b class=\"k\">拉黑有提醒：</b>访客把机器人拉黑时，他的话题里会出现 🚫 提醒；他取消拉黑时有 ✅ 提醒，不用你去猜他还在不在；发出 ✅ 提醒的同时，之前那条 🚫 提醒会被一并删掉，话题里只留最新状态。如果他拉黑之前已经通过验证，拉黑的那一刻验证会被一并重置：改回待验证、信任一并撤销、没用掉的通行证作废，🚫 提醒里会写明已经重置。他之后解除拉黑也不会自动恢复，回来发消息时要重新过一遍验证。已经被你拉黑的人不受这条影响，不会因为拉黑机器人被改成待验证。</li>
       <li><b class=\"k\">转发失败有提醒：</b>投票、位置、游戏这类本体转不过来的消息，会在话题里落一张占位卡、访客那边也会收到一句提示（见文末「不支持清单」）；其他复制失败会在话题里留一行 ⚠️ 提醒你留意；要是在群里手动关闭了某个话题，访客再发消息时机器人会先把话题重新打开再投递，不会另建新话题；访客短时间内发得太频繁时，超出部分会被限流丢弃，并在话题里提醒一次。</li>
       <li><b class=\"k\">命令回执不留痕：</b>你在话题里发出的命令消息，会在处理后立即被撤回；/note 的查看与保存、/notedelete、/reverify、/ban、/unban、/card 重建、话题里 /pause 与 /resume 的结果提示，还有打错命令时的「未识别的命令」提示，都是短暂显示，约 5 秒后自动删除，话题里不会堆积这类回执。例外：/note 保存失败（比如备注超长）时，命令原文会保留下来，方便你照着改短了重发。</li>
       <li><b class=\"k\">被轰炸时先开启服务熔断：</b>私聊发 <code>/pause 60</code> 暂停机器人 60 分钟（主菜单、网页管理台里也有开关），期间访客新发的消息会被机器人当场删除、不补送——消息发出去就消失，就是还在暂停的信号；对熔断前已送达消息的编辑和反应同样会被拒收、不再同步到话题副本（编辑能把旧消息整段换成新内容，放行等于绕过暂停发新消息）；开启服务熔断回复时，被拒的访客会收到一张警告，每位访客每轮暂停至多一张，恢复服务时警告会自动删除（关闭熔断回复时完全静默，警告也不发），被拒的编辑不会在恢复后补同步，记得提醒对方恢复后重新编辑或重发；这句警告可以在管理台「文案与呈现」里改成自己的说法；开启服务熔断回复时，每位访客会收到一条「请稍后再试」，恢复后记得提醒对方重发重要消息；恢复服务时，那条「请稍后再试」会自动改成「✅ 服务已恢复」，访客一看便知；这条恢复提示会在访客下一次发消息时自动撤回（暂停期间收到这条回复的人很多时，会在恢复后的头几条消息里分批改完）。到期自动恢复（恢复通知会在到期后第一条消息到来时一并送达，没人发消息时收不到通知是正常的），也可随时 <code>/resume</code> 提前恢复。</li>
@@ -15689,10 +18753,10 @@ function buildGuidePage(pageCtx = {}) {
     <h2>⌨️ 命令速查</h2>
     <p>命令菜单按身份显示：访客在私聊里点开菜单，只看得到 /start；管理员命令只出现在主管理员自己的私聊菜单里，话题命令只出现在接待群里，访客看不到。</p>
     <p>下面这些命令都在<b class=\"k\">访客的话题里</b>发送（在私聊里发没用）：</p>
-    <div class=\"cmd\"><code>/ban</code><div>封禁这位访客：他再发来的消息会被当场删掉、不再转进来，他会收到一条「⚠️ 您已被管理员封禁，无法继续发送消息。」的通知。</div></div>
-    <div class=\"cmd\"><code>/unban</code><div>解除封禁：他会收到一条「✅ 管理员已解除对您的封禁，现在可以继续发送消息。」，之后恢复正常转发。</div></div>
+    <div class=\"cmd\"><code>/ban</code><div>拉黑这位访客：他再发来的消息会被当场删掉、不再转进来，他会收到一条「⚠️ 您已被管理员拉黑，无法继续发送消息。」的通知。</div></div>
+    <div class=\"cmd\"><code>/unban</code><div>除黑：他会收到一条「✅ 管理员已为您除黑，现在可以继续发送消息。」，之后恢复正常转发。</div></div>
     <div class=\"cmd\"><code>/delete</code><div>先回复选中一条消息、再发这条命令：双向删除那条消息。</div></div>
-    <div class=\"cmd\"><code>/terminate</code><div>结束会话并删掉整个话题（删了找不回来，谨慎用）。</div></div>
+    <div class=\"cmd\"><code>/terminate</code><div>结束会话并彻底清掉这位访客：整个话题、访客私聊里的聊天副本、访客档案一并删除（与访客列表里「连话题、私聊一起清空」相同，删了找不回来，谨慎用）。</div></div>
     <div class=\"cmd\"><code>/clear</code><div>清空和这位访客的整段聊天记录：话题里的转发副本和访客私聊里的副本一起删（会先弹确认按钮），私聊里的欢迎消息、验证卡与熔断回复卡也一并删掉，话题和访客档案保留；私聊里 48 小时前的消息删不掉，清完会报告条数。</div></div>
     <div class=\"cmd\"><code>/card</code><div>重新生成这个话题的资料卡。</div></div>
     <div class=\"cmd\"><code>/reverify</code><div>让这位访客重新做一次验证。</div></div>
@@ -15712,24 +18776,24 @@ function buildGuidePage(pageCtx = {}) {
     <ul>
       <li><b class=\"k\">基础配置：</b>欢迎消息、验证方式与题目、已验证超时清理（两种）。删档版填一个天数（比如 90），长期没动静的访客会被自动清除并释放位置；填 0 表示永不自动清。注意：被清掉的人下次再来会新建一个话题，老话题会留着当存档。另有温和版「改回待验证」：同样在基础配置里填天数，到期只把人改回待验证，档案、备注与话题都留着，对方回来重新验证后还在原话题继续聊；两种可以同时开，一般温和版的天数设得更小。这一区还管参数与开关：转发限流的强度、通行证与验证链接的有效期、问答锁定的次数与时长、命令回执停留几秒（数字都带安全范围，填超了不保存），以及功能开关：反应同步、转发失败提醒、拉黑提醒，用不上哪个就关掉。（编辑标记不在开关之列：编辑同步成功就自动在被改消息下方附上「✍🏼已编辑」标记，两个方向都一样。）</li>
       <li><b class=\"k\">类型过滤：</b>不想转发的消息类型（贴纸、语音、视频等）在这里关掉，对方发了也不会过到对面去。</li>
-      <li><b class=\"k\">屏蔽关键词：</b>访客的话里出现关键词会被拦下并记一次数，次数达到你设的阈值就自动封禁他，口径与手动封禁完全一致（新消息即删、同样发送封禁通知）。已信任的访客不在此列：对他们不拦截、不计数、不自动封禁。不会写正则表达式也没关系，直接填普通词句就行。</li>
+      <li><b class=\"k\">屏蔽关键词：</b>访客的话里出现关键词会被拦下并记一次数，次数达到你设的阈值就自动拉黑他，口径与手动拉黑完全一致（新消息即删、同样发送拉黑通知）。已信任的访客不在此列：对他们不拦截、不计数、不自动拉黑。不会写正则表达式也没关系，直接填普通词句就行。</li>
       <li><b class=\"k\">自动回复：</b>访客的话包含某个词时，机器人自动回一句你预设的话（比如包含「价格」就自动回价目说明）。</li>
       <li><b class=\"k\">协管员：</b>把帮你接待的人的 Telegram 数字 ID 填进来（多个用逗号隔开）。协管员能在话题里回复、用命令、贴表情，但进不了网页管理台，也看不到访客列表；这一区还有一份「成员看门狗豁免名单」，把合法的其他机器人或账号 ID 填进去，它们进管理群时就不会触发成员告警。</li>
       <li><b class=\"k\">服务熔断：</b>被消息轰炸时在这里一键暂停机器人（或用 /pause 命令），可设定暂停时长、到期自动恢复；还能设置暂停期间给访客的回复语句，或关掉回复保持完全静默。</li>
-      <li><b class=\"k\">文案与呈现：</b>答错与锁定提示、人机验证卡正文、通行证送达、熔断恢复、熔断编辑警告、拉黑 / 解封提醒、发给访客的封禁 / 解封通知、关键词命中与类型过滤的拒绝提示、特殊类型无法转达提示，这些机器人说的话都能改成你自己的口气；话题名的样式（备注在前还是名字在前、带不带 ID）、主菜单上显示哪些按钮、访客列表默认排序与每页条数、时间显示的时区（默认 Asia/Singapore），也都在这里。</li>
+      <li><b class=\"k\">文案与呈现：</b>机器人对访客说的话大多能改成你自己的口气：管理台可配文案共 19 项，欢迎消息在「基础配置」、熔断期间回复在「服务熔断」，其余都在这一区——答错提示与锁定提示、人机验证卡正文、通行证送达、熔断恢复、熔断编辑警告、拉黑 / 解除拉黑提醒、发给访客的拉黑 / 除黑通知、关键词命中与类型过滤的拒绝提示（类型过滤分发送类与转发类两条模板）、特殊类型无法转达提示；话题名的样式（备注在前还是名字在前、带不带 ID）、主菜单上显示哪些按钮、访客列表默认排序与每页条数、时间显示的时区（默认 Asia/Singapore），也都在这里。</li>
       <li><b class=\"k\">安全与审计：</b>网页链接万一泄露（截图、转发、浏览器历史都可能漏出去），可以在这里一键让访客列表 / 网页管理台 / 新手引导某一页的已发链接全部失效，再重新发送 /start 换新链接；谁在什么时候做过删除、发通行证、改配置这类敏感操作，这里也留有一份审计记录可查（保留 90 天）。吊销只影响网页链接，验证链接与一次性通行证不受影响；若怀疑签名密钥泄露，仅吊销不够，需要到 Cloudflare 换掉 LINK_SECRET（未设置时为 WEBHOOK_SECRET）并用新值重跑一次 setWebhook，旧签名才会全部作废。</li>
     </ul>
-    <div class=\"tip\">管理台的网页链接 10 分钟过期；剩不到 2 分钟时，页面顶部会先亮一条横幅提醒；打开时、或者开着页面闲置超时后保存时，都会提示过期，重新发送 /start、在新主菜单上重新打开就行。</div>
+    <div class=\"tip\">${pageCtx.appMode ? '你现在是在小程序里打开管理台：登录会话有效 6 小时，外壳会在到期前自动换新；万一页面提示失效，关掉小程序重新打开、或点小程序顶部的「重新进入」即可。' : '管理台的网页链接 10 分钟过期；剩不到 2 分钟时，页面顶部会先亮一条横幅提醒；打开时、或者开着页面闲置超时后保存时，都会提示过期，重新发送 /start、在新主菜单上重新打开就行。'}</div>
   </section>
 
   <section id=\"g-users\">
     <h2>📋 访客列表与数据统计</h2>
     <ul>
       <li><b class=\"k\">两个标签页：</b>「访客列表」和「数据统计」，默认打开列表页，点顶部标签切换。</li>
-      <li><b class=\"k\">找人：</b>页面右下角有一组浮动按钮：点放大镜会展开搜索框，可以按名字、用户名、数字 ID、甚至你写的备注来搜，搜索词生效时收起的按钮上会亮蓝点提醒；列表往下翻一段后，组里还会出现一个回顶按钮。这组按钮可以长按拖动摆放：按住任意一颗拖动、松手吸附到屏幕左侧或右侧，觉得挡住列表就把它挪开；展开搜索时它回到输入法上方（靠左时搜索框改为向右展开），收起回到放它的位置，拖回右下角原位会恢复自动避让分页条；关掉页面再打开则回到原位。页眉下方的「全部 / 已验证 / 待验证 / 已屏蔽 / 被屏蔽」是快速筛选（「被屏蔽」列的是拉黑了机器人的人）；筛选下方的一行按钮管排序——左半选按最后活跃还是首次来访（第一次与机器人互动的时间）排，右半选倒序还是正序。在列表上左右滑动，也能在五个筛选和「数据统计」之间切换。翻页除了点上一页 / 下一页，分页条上的页码下拉可以直接跳到任意一页。</li>
+      <li><b class=\"k\">找人：</b>页面右下角有一组浮动按钮：点放大镜会展开搜索框，可以按名字、用户名、数字 ID、甚至你写的备注来搜，搜索词生效时收起的按钮上会亮蓝点提醒；列表往下翻一段后，组里还会出现一个回顶按钮。这组按钮可以长按拖动摆放：按住任意一颗拖动、松手吸附到屏幕左侧或右侧，觉得挡住列表就把它挪开；展开搜索时它回到输入法上方（靠左时搜索框改为向右展开），收起回到放它的位置，拖回右下角原位会恢复自动避让分页条；关掉页面再打开则回到原位。页眉下方的「全部 / 已验证 / 待验证 / 已拉黑 / 被拉黑」是快速筛选（「被拉黑」列的是拉黑了机器人的人）；筛选下方的一行按钮管排序——左半选按最后活跃还是首次来访（第一次与机器人互动的时间）排，右半选倒序还是正序。在列表上左右滑动，也能在五个筛选和「数据统计」之间切换。翻页除了点上一页 / 下一页，分页条上的页码下拉可以直接跳到任意一页。</li>
       <li><b class=\"k\">位置会记住：</b>每个筛选与搜索组合下翻到的页码和滚动位置都会被记住，切去别处再切回来，会自动回到离开时的位置（内容是重新拉取的新数据）；手动更换排序会清掉全部位置记忆，各视图都从第一页重新开始。</li>
-      <li><b class=\"k\">对某个人操作：</b>每行有「重置验证」（让他重新验证）、「话题」（一键跳到话题群里和他的对话）、「删除」（“仅删除记录”只删机器人这边的档案，话题和聊天记录都不动；“连话题、私聊一起清空”会连群里的话题、和访客与机器人私聊里的聊天副本一起清掉，私聊里的欢迎消息、验证卡与熔断回复卡也一并删掉，私聊里 48 小时前的消息删不掉，清完会报告条数）、「🎫 通行证」（给还没通过验证的人发一张一次性通行证，他点开确认即可通过）和「备注」（写一句只有管理员看得到的话，会同步显示到他的资料卡上）。发完通行证后，他那一行会出现「🎫 已发证 · 剩 N 分钟」徽标，按钮变成「🎫 重新发放」，他用证通过后徽标自动消失。行里还有「🤝 信任」（只有一个信任开关：免验证、免转发限流、免类型过滤、免超时清理，见「验证」一节；关键词封禁对他同样无效）和「🚫 屏蔽 / ✅ 解封」（与 /ban、/unban 同一套封禁：屏蔽后他再发来的新消息会被立即删掉；解封时他会收到一条解除通知）；设为信任的人行上会挂「🤝 已信任」徽标，屏蔽中的人挂「已屏蔽」徽标。</li>
-      <li><b class=\"k\">统计页：</b>总览一排九个数字，排在前面的是和列表筛选对应的五个：访客总数、已验证、待验证、已屏蔽、被屏蔽，后面是未开始、已信任、建有专属话题的人数和没用掉的通行证数；再往下是过去 24 小时、7 天、30 天分别新增了多少人、多少人活跃（活跃还分新客和老客）、收发了多少条消息。这九个数字都能点：前五个点开会直接切到访客列表并选中对应筛选；后四个在列表里没有单独的筛选，点开会整页推入一个只属于这批人的名单页——顶部是返回箭头、人群名和紧跟在名字后面的人数，名单上方有和访客列表同一条排序栏（按最后活跃或首次来访、正序或倒序），两边共用一份排序设置：在这边改了排序，回到访客列表也是这个顺序，反过来也一样；点返回箭头回到统计页。提醒一句：消息量是按转发记录数的，系统只留最近 90 天，所以统计最多往前看 90 天。</li>
+      <li><b class=\"k\">对某个人操作：</b>每行的按钮按对方当前的状态显示，用不上的就不出现。「备注」和「删除」一直都在：「备注」写一句只有管理员看得到的话，会同步显示到他的资料卡上；「删除」里“仅删除记录”只删机器人这边的档案，话题和聊天记录都不动，“连话题、私聊一起清空”会连群里的话题、和访客与机器人私聊里的聊天副本一起清掉，私聊里的欢迎消息、验证卡与熔断回复卡也一并删掉，私聊里 48 小时前的消息删不掉，清完会报告条数。有话题时还有「话题」，一键跳到话题群里和他的对话。「重置验证」（让他重新验证）只在对方已验证时出现：还没验证的人点它没有意义，还可能误伤他没用掉的通行证，所以不显示。「🎫 通行证」只在对方还没通过验证、没有被你拉黑、也没有拉黑机器人时出现：给他发一张一次性通行证，他点开确认即可通过。发完通行证后，他那一行会出现「🎫 已发证 · 剩 N 分钟」徽标，按钮变成「🎫 重新发放」，他用证通过后徽标自动消失。「🤝 信任」只有一个信任开关：免验证、免转发限流、免类型过滤、免超时清理，见「验证」一节；关键词自动拉黑对他同样无效。对方已被你拉黑时要先除黑才能设信任，所以拉黑中又还没设信任的人不显示这颗按钮；已经设了信任的人，仍可点「↩️ 取消信任」收回。「🚫 拉黑 / ✅ 除黑」与 /ban、/unban 同一套拉黑：拉黑后他再发来的新消息会被立即删掉；除黑时他会收到一条除黑通知。设为信任的人行上会挂「🤝 已信任」徽标，拉黑中的人挂「已拉黑」徽标。</li>
+      <li><b class=\"k\">统计页：</b>总览一排九个数字，排在前面的是和列表筛选对应的五个：访客总数、已验证、待验证、已拉黑、被拉黑，后面是未开始、已信任、建有专属话题的人数和没用掉的通行证数；再往下是过去 24 小时、7 天、30 天分别新增了多少人、多少人活跃（活跃还分新客和老客）、收发了多少条消息。这九个数字都能点：前五个点开会直接切到访客列表并选中对应筛选；后四个在列表里没有单独的筛选，点开会整页推入一个只属于这批人的名单页——顶部是返回箭头、人群名和紧跟在名字后面的人数，名单上方有和访客列表同一条排序栏（按最后活跃或首次来访、正序或倒序），两边共用一份排序设置：在这边改了排序，回到访客列表也是这个顺序，反过来也一样；点返回箭头回到统计页。提醒一句：消息量是按转发记录数的，系统只留最近 90 天，所以统计最多往前看 90 天。</li>
     </ul>
   </section>
 
@@ -15748,7 +18812,9 @@ function buildGuidePage(pageCtx = {}) {
     <h2>🔄 版本与更新</h2>
     <ul>
       <li>主菜单顶部、标题下面有一行当前版本号；有新版本时，那一行会变成可以点开的链接，机器人也会私聊通知主管理员一次（只通知一次，不刷屏）。</li>
-      <li>想手动确认时，点主菜单的「🔄 检查更新」；查太勤会被限速（5 分钟最多查一次），这是故意的，防止白白消耗额度。</li>
+      <li>想手动确认时，点主菜单的「🔄 检查更新」；查太勤会被限速（5 分钟最多查一次），这是故意的，防止白白消耗额度。检查走的是仓库网页通道，不再依赖容易被限流的接口；万一检查失败，卡上会把失败原因一并写明，不会只剩一句失败。</li>
+      <li><b class=\"k\">一键自更新（可选）：</b>启用后，检查更新卡上会多一行「自更新：就绪」；发现新版时还会多一颗「🆙 一键更新到 vX.Y.Z」按钮——点它、再确认一次，机器人就自己把新版拉下来换上，换上后卡片会先显示「已切换，确认中」，确认通常当场完成、卡片随即变成更新完成；万一没完成，给机器人发任意一条消息或打开「检查更新」即可完成确认，不会卡住；当场没确认完时，机器人还会另发一条消息，讲明最晚要在什么时间前确认、逾期仍未确认就判定本次更新失败；确认没通过会自动换回上一版，卡上的「↩️ 回滚到上一版」也能随时手动退回。全程在手机上点两下就行，不用开电脑。没启用时卡上只显示「自更新：未配置」，其他功能完全不受影响。</li>
+      <li><b class=\"k\">怎么启用一键自更新：</b>给这个 Worker 加三个绑定（Cloudflare 控制台 → 这个 Worker → 设置 → 变量和机密）：两个普通变量 CF_ACCOUNT_ID（你的 Cloudflare 账号 ID，控制台首页或任意域名的概览页就能看到）和 CF_WORKER_ID（这个 Worker 的 ID，用下面这枚令牌查一次账号下的 Worker 列表，就能看到每个 Worker 的名字与 ID）；再加一个机密 CF_API_TOKEN，值是你在 Cloudflare「我的个人资料 → API 令牌」里新建的一枚令牌——用「编辑 Cloudflare Workers」模板、账户范围只选你自己这一个账号。三项都配齐后，打开检查更新卡看到「自更新：就绪」就是启用成功；若显示「自更新：令牌不可用」，多半是令牌填错或权限不够，回去核对令牌。</li>
       <li>升级不丢东西：访客、配置、备注都存在数据库里，按项目仓库里的部署教程、换上新版文件重新部署即可。</li>
     </ul>
   </section>
@@ -15756,7 +18822,7 @@ function buildGuidePage(pageCtx = {}) {
   <section id=\"g-faq\">
     <h2>❓ 常见问题</h2>
     <p class=\"q\">关掉某个话题，是不是就把这个访客停掉了？</p>
-    <p>不是。关话题只对普通群成员生效，机器人和管理员照样能在里面发消息。想真正停掉一个访客，在他的话题里发 /ban；想连话题一起清掉，发 /terminate。</p>
+    <p>不是。关话题只对普通群成员生效，机器人和管理员照样能在里面发消息。想真正停掉一个访客，在他的话题里发 /ban；想连话题、私聊副本和档案一起彻底清掉，发 /terminate。</p>
     <p class=\"q\">输入 / 时，/note 这些新命令不出现在候选里？</p>
     <p>那是 Telegram App 自己缓存了旧的命令名单，彻底关掉 App 再重开就会刷新；等不及也可以把命令手打全，一样有效。</p>
     <p class=\"q\">编辑过的消息为什么没有官方的「已编辑」小字？</p>
@@ -15766,7 +18832,7 @@ function buildGuidePage(pageCtx = {}) {
     <p class=\"q\">访客说验证一直过不了，怎么办？</p>
     <p>先让他换个网络或重启 App 再试。还是不行，就给他发一张一次性通行证：打开访客列表，在他那一行点「🎫 通行证」，机器人会私聊发给他一张 30 分钟有效的通行证，他点开确认就能通过，不用再折腾验证。你也可以发 /testverify 自己点一遍，看看验证页是否正常，或者在管理台临时把验证方式切成静态问答或顺序点击，让他先通过。</p>
     <p class=\"q\">网页打开提示「链接无效或已过期」？</p>
-    <p>管理台、访客列表和这本引导的链接都是 10 分钟有效的签名链接：打开时报错、或者页面开久了点保存提示「链接已过期」，都是它到期了。重新发送 /start，在新主菜单上重新打开即可；保存失败的那次修改不会生效，记得重新填一遍。</p>
+    <p>${pageCtx.appMode ? '你现在是在小程序里打开的：小程序的登录会话有效 6 小时，外壳会在到期前自动换新会话；万一页面提示失效，关掉小程序重新打开、或点小程序顶部的「重新进入」即可恢复；' : '管理台、访客列表和这本引导的链接都是 10 分钟有效的签名链接：打开时报错、或者页面开久了点保存提示「链接已过期」，都是它到期了。重新发送 /start，在新主菜单上重新打开即可；'}保存失败的那次修改不会生效，记得重新填一遍。</p>
   </section>
 
   <section id=\"g-limits\">
@@ -15783,6 +18849,10 @@ function buildGuidePage(pageCtx = {}) {
 
 </main>
 <script>
+  // 未保存草稿口径（第十一轮修复批 C，中 5）：本页
+  // 没有可编辑字段，恒干净；暴露同名查询口径与另
+  // 外两页统一，外壳切页签前的询问在此恒放行。
+  window.__hasUnsavedDraft = function () { return false; };
   var gPad = 0;
   function gFixPad() {
     var hd = document.getElementById('ghead');
@@ -15860,7 +18930,7 @@ function buildGuidePage(pageCtx = {}) {
   }, { passive: true });
   gSpy();
 </script>
-${expiryBannerScript(pageCtx.botUsername)}
+${pageCtx.appMode ? '' : expiryBannerScript(pageCtx.botUsername)}
 </body>
 </html>`;
 }
@@ -15956,7 +19026,7 @@ function buildPanelPage(pageCtx = {}) {
     <button class="save" data-k="verified_ttl_days" data-t="f_ttl">保存</button>
     <label>已验证改回待验证（天，0 = 关闭）</label>
     <input type="number" id="f_rvttl" min="0" max="3650" step="1">
-    <div class="hint">温和版：超过该天数无活跃的已验证访客只改回待验证，档案、备注与话题都保留，对方回来重新验证后还在原话题里聊。被封禁 / 信任的访客不改。可与上面的删档清理同时开：一般把这个天数设得更小（先改回待验证）；删档天数从最后一次活动算起继续计时，满了照样删档。</div>
+    <div class="hint">温和版：超过该天数无活跃的已验证访客只改回待验证，档案、备注与话题都保留，对方回来重新验证后还在原话题里聊。已拉黑 / 信任的访客不改。可与上面的删档清理同时开：一般把这个天数设得更小（先改回待验证）；删档天数从最后一次活动算起继续计时，满了照样删档。</div>
     <button class="save" data-k="reverify_ttl_days" data-t="f_rvttl">保存</button>
     <h2>⚙️ 参数与开关</h2>
     <div class="hint">说明：把问答「连错锁定次数」调小后，之前已答错多次的访客会按新次数提前锁定；已经在锁定期内的访客按落锁时的时长走完。验证链接与通行证的有效期调短，不影响已经发出去的（按发出时的时长到期）。</div>
@@ -15987,7 +19057,7 @@ function buildPanelPage(pageCtx = {}) {
     <label>转发失败提醒（话题 ⚠️ 与管理员告警）</label>
     <select id="t_relayfail"><option value="true">开启</option><option value="false">关闭</option></select>
     <button class="save" data-k="relay_fail_notice_enabled" data-t="t_relayfail">保存</button>
-    <label>拉黑 / 解封提醒</label>
+    <label>拉黑 / 解除拉黑提醒</label>
     <select id="t_blocknotice"><option value="true">开启</option><option value="false">关闭</option></select>
     <button class="save" data-k="block_notice_enabled" data-t="t_blocknotice">保存</button>
     <div class="hint">数字参数都带安全范围，超出范围会报错不保存；开关关掉后对应功能整体停用，随时可以再打开。</div>
@@ -16001,7 +19071,7 @@ function buildPanelPage(pageCtx = {}) {
 
   <section id="sec-keyword" hidden>
     <h2>🚫 屏蔽关键词</h2>
-    <label>自动封禁阈值（命中次数，1～100）</label>
+    <label>自动拉黑阈值（命中次数，1～100）</label>
     <input type="number" id="f_threshold" min="1" max="100" step="1">
     <button class="save" data-k="block_threshold" data-t="f_threshold">保存</button>
     <label>关键词列表（支持正则表达式）</label>
@@ -16052,7 +19122,7 @@ function buildPanelPage(pageCtx = {}) {
     <textarea id="f_pausereply" rows="2"></textarea>
     <button class="save" data-k="pause_reply_text" data-t="f_pausereply">保存</button>
     </div>
-    <div class="hint">暂停期间访客新发的消息会被删除、不转发，恢复后不会补送，请提醒对方重发重要内容；对已送达消息的编辑与表情反应也会被拒收、不再同步，上面开启回复时，被拒的访客每轮至多收到一张警告（文案在「文案与呈现」里改），恢复服务时警告自动删除；关闭回复时完全静默，警告也不发。已被封禁的访客不会收到回复。暂停到期会自动恢复，也可随时恢复；到期时不会立刻发通知，恢复通知会在到期后第一条消息到来时一并送达，没人发消息时收不到通知是正常的。</div>
+    <div class="hint">暂停期间访客新发的消息会被删除、不转发，恢复后不会补送，请提醒对方重发重要内容；对已送达消息的编辑与表情反应也会被拒收、不再同步，上面开启回复时，被拒的访客每轮至多收到一张警告（文案在「文案与呈现」里改），恢复服务时警告自动删除；关闭回复时完全静默，警告也不发。已拉黑的访客不会收到回复。暂停到期会自动恢复，也可随时恢复；到期时不会立刻发通知，恢复通知会在到期后第一条消息到来时一并送达，没人发消息时收不到通知是正常的。</div>
   </section>
   <section id="sec-style" hidden>
     <h2>🎨 文案与呈现</h2>
@@ -16080,18 +19150,18 @@ function buildPanelPage(pageCtx = {}) {
     <label>拉黑提醒（发到访客的话题里）</label>
     <textarea id="s_block" rows="2"></textarea>
     <button class="save" data-k="block_notice_text" data-t="s_block">保存</button>
-    <label>解封提醒（发到访客的话题里）</label>
+    <label>解除拉黑提醒（发到访客的话题里）</label>
     <textarea id="s_unblock" rows="2"></textarea>
     <button class="save" data-k="unblock_notice_text" data-t="s_unblock">保存</button>
-    <label>封禁通知（发给被封禁的访客）</label>
+    <label>拉黑通知（发给已拉黑的访客）</label>
     <textarea id="s_vblocked" rows="2"></textarea>
     <button class="save" data-k="visitor_blocked_text" data-t="s_vblocked">保存</button>
-    <label>解封通知（发给被解封的访客）</label>
+    <label>除黑通知（发给已除黑的访客）</label>
     <textarea id="s_vunblocked" rows="2"></textarea>
     <button class="save" data-k="visitor_unblocked_text" data-t="s_vunblocked">保存</button>
     <label>关键词命中提示（访客消息命中屏蔽关键词时发出）</label>
     <textarea id="s_kwhit" rows="2"></textarea>
-    <div class="hint">{count} 会替换成当前命中次数、{threshold} 替换成自动封禁的阈值；不写占位符就按原文发送。</div>
+    <div class="hint">{count} 会替换成当前命中次数、{threshold} 替换成自动拉黑的阈值；不写占位符就按原文发送。</div>
     <button class="save" data-k="keyword_hit_text" data-t="s_kwhit">保存</button>
     <label>类型过滤拒绝提示 · 发送类（发给访客）</label>
     <textarea id="s_fsend" rows="2"></textarea>
@@ -16156,7 +19226,7 @@ function buildPanelPage(pageCtx = {}) {
     <button class="save danger" id="revoke_panel">吊销管理台链接（本页也会失效）</button>
     <div class="hint">吊销只让已发出的对应网页链接失效；验证链接与一次性通行证不受影响。若怀疑签名密钥泄露，仅吊销不够：请到 Cloudflare 把 LINK_SECRET（未设置 LINK_SECRET 时为 WEBHOOK_SECRET）换成新值，并用新值重跑一次 setWebhook，之后所有旧签名（含验证与通行证链接）全部作废。</div>
     <label>管理操作审计（每页 100 条，保留 90 天）</label>
-    <div class="hint">删除访客、发通行证、改信任与屏蔽、改配置、吊销链接的成功与失败都会记在这里。只记谁在何时对谁做了什么，不记备注内容与配置值。</div>
+    <div class="hint">删除访客、发通行证、改信任与拉黑、改配置、吊销链接的成功与失败都会记在这里。只记谁在何时对谁做了什么，不记备注内容与配置值。</div>
     <input type="text" id="audit_f_admin" placeholder="按管理员 ID 筛选（可空）">
     <input type="text" id="audit_f_action" placeholder="按动作筛选，如 delete / config_set（可空）">
     <input type="text" id="audit_f_target" placeholder="按目标筛选，子串匹配（可空）">
@@ -16169,6 +19239,7 @@ function buildPanelPage(pageCtx = {}) {
 <script>
 var qs = new URLSearchParams(location.search);
 var AUTH = { u: qs.get('u'), e: qs.get('e'), s: qs.get('s') };
+var APPMODE = !!(AUTH.s && AUTH.s.indexOf('app.') === 0);
 var FILTER_DEFS = [
   ['enable_image_forwarding', '图片/视频/文件'],
   ['enable_link_forwarding', '链接'],
@@ -16188,7 +19259,7 @@ function toast(msg) {
   setTimeout(function () { t.style.display = 'none'; }, 2200);
 }
 
-var ERROR_TEXT = { unauthorized: '链接已过期，重新发送 /start 换新菜单', 'too large': '内容太长', 'bad json': '请求格式错误', 'bad userId': '参数错误', nonce_invalid: '操作凭据已失效，请重试' };
+var ERROR_TEXT = { unauthorized: APPMODE ? '会话已失效，请关闭小程序后重新打开，或点小程序顶部的「重新进入」。' : '链接已过期，重新发送 /start 换新菜单', 'too large': '内容太长', 'bad json': '请求格式错误', 'bad userId': '参数错误', nonce_invalid: '操作凭据已失效，请重试' };
 function translateError(d) {
   if (d && d.error && ERROR_TEXT[d.error]) d.error = ERROR_TEXT[d.error];
   return d;
@@ -16209,6 +19280,9 @@ function saveConfig(key, value) {
   return post('/api/nonce', { scope: 'panel', action: 'config_set', target: key, params: { value: String(value) } }).then(function (m) {
     if (!m || !m.ok || !m.nonce) return { ok: false, error: (m && m.error) || '凭据签发失败' };
     return post('/api/config/set', { key: key, value: value, nonce: m.nonce });
+  }).then(function (d) {
+    if (d && d.ok) panelMarkSaved(key, value);
+    return d;
   });
 }
 
@@ -16314,6 +19388,43 @@ function renderFilters(vals) {
   });
 }
 
+// 未保存草稿口径（第十一轮修复批 C，中 5）：外壳
+// 切页签前同源询问本页的 __hasUnsavedDraft。基线
+// 在配置填充完成后由 panelSnapshot 拍下（填充前
+// 分区未解隐、字段不可编辑，不会漏记），逐字段
+// 保存成功后由 panelMarkSaved 把该字段基线更新
+// 为已保存值；查询时逐字段现值与基线比对，改回
+// 原值即不算脏。开关类即时保存字段（不在 .save
+// 逐字段保存之列）没有草稿概念，不在此口径内。
+var panelBase = null;
+function panelFieldVal(el) { return el.type === 'checkbox' ? String(el.checked) : String(el.value); }
+function panelSnapshot() {
+  panelBase = {};
+  var btns = document.querySelectorAll('.save[data-k]');
+  for (var i = 0; i < btns.length; i++) {
+    var el = document.getElementById(btns[i].getAttribute('data-t'));
+    if (el) panelBase[el.id] = panelFieldVal(el);
+  }
+}
+function panelMarkSaved(key, value) {
+  if (!panelBase) return;
+  var btns = document.querySelectorAll('.save[data-k]');
+  for (var i = 0; i < btns.length; i++) {
+    if (btns[i].getAttribute('data-k') !== key) continue;
+    var el = document.getElementById(btns[i].getAttribute('data-t'));
+    if (el) panelBase[el.id] = String(value);
+  }
+}
+window.__hasUnsavedDraft = function () {
+  if (!panelBase) return false;
+  var btns = document.querySelectorAll('.save[data-k]');
+  for (var i = 0; i < btns.length; i++) {
+    var el = document.getElementById(btns[i].getAttribute('data-t'));
+    if (!el || !(el.id in panelBase)) continue;
+    if (panelFieldVal(el) !== panelBase[el.id]) return true;
+  }
+  return false;
+};
 var saveBtns = document.querySelectorAll('.save[data-k]');
 for (var i = 0; i < saveBtns.length; i++) {
   saveBtns[i].onclick = function () {
@@ -16446,7 +19557,7 @@ fetch('/api/config?' + qs.toString())
     function setChk(id, on) { var el = document.getElementById(id); if (el) el.checked = !!on; }
     if (!d.ok) {
       document.getElementById('loading').className = 'loadfail';
-      setText('loading', '加载失败：无权访问或链接已过期，请回主菜单重新打开。');
+      setText('loading', APPMODE ? '加载失败：会话已失效，请关闭小程序后重新打开，或点小程序顶部的「重新进入」。' : '加载失败：无权访问或链接已过期，请回主菜单重新打开。');
       return;
     }
     document.getElementById('loading').hidden = true;
@@ -16508,10 +19619,11 @@ fetch('/api/config?' + qs.toString())
     var secs = document.querySelectorAll('section');
     for (var j = 0; j < secs.length; j++) secs[j].hidden = false;
     pSpy();
+    panelSnapshot();
   })
   .catch(function () {
     document.getElementById('loading').className = 'loadfail';
-    document.getElementById('loading').textContent = '加载失败，请回主菜单重新打开。';
+    document.getElementById('loading').textContent = APPMODE ? '加载失败，请关闭小程序后重新打开，或点小程序顶部的「重新进入」。' : '加载失败，请回主菜单重新打开。';
   });
 var pPad = 0;
 function pFixPad() {
@@ -16551,8 +19663,172 @@ function pScrollToY(endY) {
     var e = 1 - Math.pow(1 - p, 3);
     window.scrollTo(Math.round(startX * (1 - e)), Math.round(startY + dy * e));
     pAnim = p < 1 ? requestAnimationFrame(pStep) : 0;
+    if (p >= 1) pkbResume();
   }
   pAnim = requestAnimationFrame(pStep);
+}
+// 键盘避让（-v163b6）：本页是窗口滚动（与列表页
+// 的内滚 #uscroll 不同），文本控件聚焦后此前没有
+// 任何滚动照顾：键盘升起、布局视口收缩时，控件连
+// 同它的保存按钮被压在键盘后面，原生聚焦滚动即
+// 便发生也是瞬移硬切。本路径在本页内自带一份与
+// 列表页备注避让同口径的实现：120ms 轮询逐拍实
+// 测几何、每拍只做最小揭示（控件下沿连同其后最
+// 近的保存按钮须落在可见带内、下沿留 12px，上
+// 沿不被固定页眉压住）、2px 材料门；滚动写入走
+// 280ms easeOutCubic 补间（PKB_DUR，与列表页
+// NEKB 同值同缓动），与 chip 导航的 pAnim 补间
+// 互斥（起步先停对方，chip 点击先停本看守）。程
+// 序滚动只经 window.scrollTo 写入，不会触发
+// wheel/touchstart 这两个真实输入事件，不存在
+// 把自己的滚动误判成手动滚动的面；wheel/
+// touchstart 一到先停补间让路（看守仍按拍校
+// 正，与列表页一致）。失焦停表，键盘收起不回
+// 滚。事件用 focusin/focusout 委托，静态与后加
+// 的文本控件一并覆盖。
+// 用户接管（-v163b7）：持续校正没有出口时，聚
+// 焦中拖动页面会被看守逐拍拉回、键盘也不收
+// （iOS 拖动不失焦）。本轮加接管判定：真实手
+// 势开窗内（touchstart/wheel 开窗、touchend 留
+// 动量尾巴、手动滚动事件续窗），非程序写入的
+// 滚动位移逐事件累计，单次手势累计超过
+// PKB_TAKEOVER_PX 即判定用户接管——主动失
+// 焦（键盘随之收起）、停看守停补间，本次会
+// 话不再校正。阈值 -v163b7 初版为 32px，
+// -v163b8 按主人拍板降到与本页材料门同量级
+// 的 2px：只要真实手动拖动产生实际位移就让
+// 位，不再等累计一截；2px 以内只剩点按抖动
+// 与亚像素噪声，不触发、纯点按不失焦。程序
+// 写入逐次记位
+// （pkbProgY/pkbProgAt），记位吻合的滚动不累
+// 计，补间自身位移绝不误判；手势窗开启期间
+// tick 不发起校正，不与手指抢位。失焦无数据
+// 副作用：本页字段只经保存按钮落库，focusout
+// 委托只停看守，文本框没有落库用的 blur/change
+// 监听（change 落库的只有开关 checkbox，不在此
+// 路径），接管失焦不存不弃、内容留待点回继续。
+// 批 C 修正（中 3）：接管失焦只认触摸来源的手势
+// 窗（pkbTouchUntil：touchstart 开窗、touchend
+// 动量尾、窗内滚动续窗，时长与手势窗同口径）；
+// wheel 开的窗只保留停补间让路与窗内不校正，不
+// 再累计触发接管——桌面端滚轮/触控板滚动不再被
+// 误判成「拖动让位」而失焦。触摸路径的阈值、累
+// 计与锁定语义一字未动。
+var PKB_DUR = 280;
+var pkbTimer = 0, pkbEl = null;
+var pkbAnim = 0, pkbFrom = 0, pkbTo = 0, pkbT0 = 0;
+var PKB_TAKEOVER_PX = 2;
+var pkbUsrAcc = 0, pkbLastY = 0, pkbHoldUntil = 0, pkbProgY = -1, pkbProgAt = 0;
+var pkbTouchUntil = 0;
+function pkbAnimStop() {
+  if (pkbAnim) { cancelAnimationFrame(pkbAnim); pkbAnim = 0; }
+}
+window.addEventListener('wheel', pkbAnimStop, { passive: true });
+window.addEventListener('touchstart', pkbAnimStop, { passive: true });
+function pkbGesture(ev) {
+  var now = Date.now();
+  if (now > pkbHoldUntil) pkbUsrAcc = 0;
+  pkbHoldUntil = now + (ev && ev.type === 'wheel' ? 600 : 5000);
+  if (ev && ev.type === 'touchstart') pkbTouchUntil = now + 5000;
+  pkbLastY = window.pageYOffset || 0;
+}
+function pkbGestureEnd() { pkbHoldUntil = Date.now() + 900; pkbTouchUntil = Date.now() + 900; }
+window.addEventListener('touchstart', pkbGesture, { passive: true });
+window.addEventListener('touchend', pkbGestureEnd, { passive: true });
+window.addEventListener('touchcancel', pkbGestureEnd, { passive: true });
+window.addEventListener('wheel', pkbGesture, { passive: true });
+window.addEventListener('scroll', function () {
+  var y = window.pageYOffset || 0;
+  var dy = y - pkbLastY;
+  pkbLastY = y;
+  if (!pkbEl) { pkbUsrAcc = 0; return; }
+  var now = Date.now();
+  if (now - pkbProgAt < 600 && Math.abs(y - pkbProgY) <= 1) return;
+  if (now > pkbHoldUntil) return;
+  if (now <= pkbTouchUntil) {
+    pkbUsrAcc += Math.abs(dy);
+    if (pkbTouchUntil < now + 600) pkbTouchUntil = now + 600;
+  }
+  if (pkbHoldUntil < now + 600) pkbHoldUntil = now + 600;
+  if (pkbUsrAcc > PKB_TAKEOVER_PX) pkbTakeover();
+}, { passive: true });
+function pkbTakeover() {
+  var el = pkbEl;
+  pkbStop();
+  if (el && el.blur) el.blur();
+}
+function pkbStop() {
+  if (pkbTimer) { clearInterval(pkbTimer); pkbTimer = 0; }
+  pkbAnimStop();
+  pkbEl = null;
+}
+function pkbIsText(el) {
+  if (!el) return false;
+  if (el.tagName === 'TEXTAREA') return true;
+  return el.tagName === 'INPUT' && (el.type === 'text' || el.type === 'number');
+}
+function pkbWatch(el) {
+  pkbStop();
+  pkbEl = el;
+  pkbUsrAcc = 0; pkbHoldUntil = 0; pkbTouchUntil = 0;
+  pkbLastY = window.pageYOffset || 0;
+  pkbProgY = pkbLastY; pkbProgAt = Date.now();
+  pkbTimer = setInterval(pkbTick, 120);
+  pkbTick();
+}
+function pkbScrollTo(target) {
+  var cur = window.pageYOffset || 0;
+  if (pkbAnim && pkbTo === target) return;
+  if (Math.abs(target - cur) <= 2) {
+    pkbAnimStop();
+    if (target !== cur) { window.scrollTo(window.pageXOffset || 0, target); pkbProgY = target; pkbProgAt = Date.now(); }
+    return;
+  }
+  pStopAnim();
+  pkbFrom = cur; pkbTo = target; pkbT0 = 0;
+  if (!pkbAnim) pkbAnim = requestAnimationFrame(pkbStep);
+}
+function pkbStep(ts) {
+  pkbAnim = 0;
+  if (!pkbEl) return;
+  if (!pkbT0) pkbT0 = ts;
+  var p = Math.min(1, (ts - pkbT0) / PKB_DUR);
+  var e = 1 - Math.pow(1 - p, 3);
+  window.scrollTo(window.pageXOffset || 0, p >= 1 ? pkbTo : Math.round(pkbFrom + (pkbTo - pkbFrom) * e));
+  pkbProgY = window.pageYOffset || 0; pkbProgAt = Date.now();
+  if (p < 1) pkbAnim = requestAnimationFrame(pkbStep);
+}
+function pkbTick() {
+  var el = pkbEl;
+  if (!el || document.activeElement !== el) { pkbStop(); return; }
+  if (Date.now() < pkbHoldUntil) return;
+  var visH = window.visualViewport ? Math.round(window.visualViewport.height) : window.innerHeight;
+  var er = el.getBoundingClientRect();
+  var bot = er.bottom;
+  var sib = el.nextElementSibling;
+  for (var i = 0; sib && i < 4; i++) {
+    if (sib.classList && sib.classList.contains('save')) { bot = Math.max(bot, sib.getBoundingClientRect().bottom); break; }
+    sib = sib.nextElementSibling;
+  }
+  var dy = 0;
+  if (bot > visH - 12) dy = Math.ceil(bot - (visH - 12));
+  else if (er.top < (pPad || 0) + 8) dy = Math.floor(er.top - ((pPad || 0) + 8));
+  if (Math.abs(dy) <= 2) return;
+  pkbScrollTo(Math.max(0, (window.pageYOffset || 0) + dy));
+}
+document.addEventListener('focusin', function (ev) { if (pkbIsText(ev.target)) pkbWatch(ev.target); });
+document.addEventListener('focusout', function (ev) { if (pkbIsText(ev.target)) pkbStop(); });
+// chip 导航后看守恢复（第十一轮修复批 C，低
+// 11）：chip 点击先停看守再 pScrollToY 定位，字
+// 段并未失焦、focusin 不会再来，看守原先无重启
+// 路径、整场停摆。导航补间落点（pStep 完成时）
+// 与被让路取消（chip 处理里 700ms 兜底计时，覆
+// 盖 600ms 的最长补间时长）后各查一次：焦点仍
+// 在适格文本控件上且看守未在跑，就重新 watch。
+function pkbResume() {
+  if (pkbEl) return;
+  var ae = document.activeElement;
+  if (pkbIsText(ae)) pkbWatch(ae);
 }
 var pChips = document.querySelectorAll('.chip');
 for (var pi = 0; pi < pChips.length; pi++) {
@@ -16562,8 +19838,10 @@ for (var pi = 0; pi < pChips.length; pi++) {
     var target = document.querySelector(id);
     if (!target) return;
     ev.preventDefault();
+    pkbStop();
     var pad = parseInt(window.getComputedStyle(document.documentElement).scrollPaddingTop, 10) || 0;
     pScrollToY((window.pageYOffset || 0) + target.getBoundingClientRect().top - pad);
+    setTimeout(pkbResume, 700);
     try { history.replaceState(null, '', id); } catch (e) {}
   });
 }
@@ -16590,7 +19868,7 @@ window.addEventListener('scroll', function () {
 }, { passive: true });
 
 function revokeLinks(scope, label) {
-  var extra = scope === 'panel' ? '\\n注意：本管理台页面也会立即失效，需回机器人主菜单重新打开。' : '';
+  var extra = scope === 'panel' ? '\\n' + (APPMODE ? '注意：本管理台页面与小程序会话也会立即失效，需关闭小程序后重新打开。' : '注意：本管理台页面也会立即失效，需回机器人主菜单重新打开。') + '' : '';
   if (!confirm('确认让所有「' + label + '」网页链接立即失效？' + extra)) return;
   post('/api/config/revoke-links', { scope: scope }).then(function (d) {
     if (d.ok) toast('已吊销：' + label + '的旧链接全部失效');
@@ -16601,7 +19879,7 @@ document.getElementById('revoke_panel').onclick = function () { revokeLinks('pan
 document.getElementById('revoke_usrlist').onclick = function () { revokeLinks('usrlist', '访客列表'); };
 document.getElementById('revoke_guide').onclick = function () { revokeLinks('guide', '新手引导'); };
 
-var AUDIT_ACTION = { config_set: '改配置', delete: '删除访客', pass: '发通行证', trust: '信任变更', block: '屏蔽变更', revoke_links: '吊销链接' };
+var AUDIT_ACTION = { config_set: '改配置', delete: '删除访客', pass: '发通行证', trust: '信任变更', block: '拉黑变更', revoke_links: '吊销链接' };
 var auditCursor = null;
 function auditUrl(cursor) {
   var q = new URLSearchParams(qs.toString());
@@ -16660,7 +19938,7 @@ document.getElementById('audit_next').onclick = function () {
   }).catch(function () {});
 };
 </script>
-${expiryBannerScript(pageCtx.botUsername)}
+${pageCtx.appMode ? '' : expiryBannerScript(pageCtx.botUsername)}
 </body>
 </html>`;
 }
@@ -18243,6 +21521,10 @@ async function handleRevokeLinks(request, env) {
     env
   );
 
+  // epoch 已变：清掉本请求的 epoch 备忘，后续读取
+  // 不会读到吊销前的值。
+  linkEpochCache(env)?.clear();
+
   await writeAdminAudit(
     env,
     parsed.adminId,
@@ -18593,7 +21875,7 @@ async function handleUserListAction(request, env) {
       return Response.json(
         {
           ok: false,
-          error: '对方已被封禁，请先解封再设为信任'
+          error: '对方已被拉黑，请先除黑再设为信任'
         },
         { status: 400 }
       );
@@ -18874,7 +22156,7 @@ async function handleUserListAction(request, env) {
       );
 
       return Response.json(
-        { ok: false, error: '对方已被封禁，请先解封再发放' },
+        { ok: false, error: '对方已被拉黑，请先除黑再发放' },
         { status: 400 }
       );
     }
@@ -19131,8 +22413,8 @@ function buildUserListPage(pageCtx = {}) {
   <button class="chip on" data-f="all">全部</button>
   <button class="chip" data-f="verified">已验证</button>
   <button class="chip" data-f="pending">待验证</button>
-  <button class="chip" data-f="blocked">已屏蔽</button>
-  <button class="chip" data-f="botblocked">被屏蔽</button>
+  <button class="chip" data-f="blocked">已拉黑</button>
+  <button class="chip" data-f="botblocked">被拉黑</button>
 </div>
 <div id="uscroll">
 <main>
@@ -19174,10 +22456,73 @@ function buildUserListPage(pageCtx = {}) {
 <script>
 var qs = new URLSearchParams(location.search);
 var AUTH = { u: qs.get('u'), e: qs.get('e'), s: qs.get('s') };
+var APPMODE = !!(AUTH.s && AUTH.s.indexOf('app.') === 0);
 var rows = [], filt = 'all', query = '', sortMode = '';
 var listTotal = 0;
 var GROUP_C = '';
 var PAGE = 15;
+// 话题跳转的打开方式（-v174b11 引入中继，-v174b12
+// 回执诚实化）：本页在小程序外壳里时是 iframe 子
+// 页，自带 SDK 够不到客户端桥（桥只注入顶层帧），
+// 直接调 openTelegramLink 发出的事件会沉没、点了
+// 没反应。壳内改把链接用 postMessage 递给外壳代开
+// 并等回执：请求带每击唯一 id 与发送时刻，回执回
+// 显 id 且带结果 opened，只认领 origin 与 source
+// （须为父窗）都对得上、id 是自己的那一份；opened
+// 为 false 立即自己兜底，约 600ms 没回执（外壳过
+// 旧、没装中继）也兜底；兜底 window.open 被拦返回
+// null 时 toast 提示失败，不再哑巴。每个在途等待
+// 独立计时互不影响；同一按钮在途期间忽略重复点
+// 击，决议后恢复。不在壳内维持旧行为：有本地
+// openTelegramLink 就用它，否则 window.open。
+// 壳内判据（-v174b12 收紧）：必须真被父窗框住才
+// 算在壳内——只带 app 会话串的链接在普通浏览器里
+// 单开时 parent 就是自己，APPMODE 单独成立不算，
+// 否则往自己 postMessage 永远等不到回执、每击白
+// 等 600ms 才走兜底。
+var topicLinkSeq = 0;
+function openTopicLink(url, btn) {
+  var inShell = window.parent !== window;
+  if (!inShell) {
+    if (window.Telegram && Telegram.WebApp && Telegram.WebApp.openTelegramLink) Telegram.WebApp.openTelegramLink(url);
+    else window.open(url, '_blank');
+    return;
+  }
+  if (btn) {
+    if (btn.__tgLinkBusy) return;
+    btn.__tgLinkBusy = true;
+  }
+  var reqId = 'tl' + Date.now().toString(36) + (topicLinkSeq++).toString(36) + Math.floor(Math.random() * 1679616).toString(36);
+  var decided = false;
+  function settle() {
+    window.removeEventListener('message', onAck);
+    if (btn) btn.__tgLinkBusy = false;
+  }
+  function fallback() {
+    var w = null;
+    try { w = window.open(url, '_blank'); } catch (e) {}
+    if (!w) toast('打开话题失败，请重试');
+  }
+  function onAck(ev) {
+    if (!ev || ev.origin !== location.origin) return;
+    if (ev.source !== window.parent) return;
+    var d = ev.data;
+    if (!d || typeof d !== 'object' || d.type !== 'tg-open-link-ack') return;
+    if (d.id !== reqId) return;
+    if (decided) return;
+    decided = true;
+    settle();
+    if (!d.opened) fallback();
+  }
+  window.addEventListener('message', onAck);
+  try { window.parent.postMessage({ type: 'tg-open-link', url: url, id: reqId, ts: Date.now() }, location.origin); } catch (e) {}
+  setTimeout(function () {
+    if (decided) return;
+    decided = true;
+    settle();
+    fallback();
+  }, 600);
+}
 var booted = false;
 // sortTouched：用户在本页亲手点过排序（boot 领养
 // uiDefaults 之前点过也算）。领养只在未点过时回
@@ -19185,7 +22530,7 @@ var booted = false;
 // 不许被领养无声覆写（第十轮审计·低3）。
 var sortTouched = false;
 var curCursor = '', cursorStack = [], nextCursor = null;
-var LABEL = { verified: '已验证', pending_verification: '待验证', blocked: '已屏蔽' };
+var LABEL = { verified: '已验证', pending_verification: '待验证', blocked: '已拉黑' };
 var CLS = { verified: 'b-ok', pending_verification: 'b-pend', blocked: 'b-ban' };
 
 function toast(msg) {
@@ -19308,6 +22653,7 @@ uScr.addEventListener('scroll', function () {
   var flS = document.getElementById('ufloat');
   if (flS) flS.classList.remove('dodgesmooth');
   if (!dodgeRaf) dodgeLoop();
+  neKbOnScroll();
   var now = Date.now();
   if (now - scrollTick < 120) return;
   scrollTick = now;
@@ -19317,6 +22663,165 @@ uScr.addEventListener('scroll', function () {
   uTopBtn();
   uSearchAutoHide();
 }, { passive: true });
+// 备注编辑键盘避让（-v163b4）：列表页是内滚架构
+// （窗口不滚、#uscroll 内滚），iOS 原生「聚焦滚到
+// 光标」只认窗口滚动、对内滚容器不作为；搜索胶囊
+// 的键盘状态机又只服务 #usearch 展开态、只补偿浮
+// 动组 transform，从不滚动内容——备注编辑器（.ne）
+// 点开聚焦后无人把卡片滚进可见带，键盘升起、布局
+// 视口收缩时编辑器下沿就留在键盘后面。本路径独立
+// 于搜索状态机（不碰 stShift/stPair/kbDodge），但
+// 沿用本页既有口径：120ms 轮询跟随几何（点开后约
+// 520ms 几何才动、vv-resize 先行，单次滚动必然差
+// 一截，故聚焦期间逐拍实测、分步校正到停稳）、
+// 2px 材料门防抖、程序滚动先置 progScrollUntil
+// 豁免（与位置回拉/平滑回顶同一口径，免得滚动监
+// 听把这当手动滚动）。每拍只做最小揭示：编辑器
+// 整体（含保存/取消行）须落在容器可见带内、下沿
+// 留 12px 呼吸；已在带内不动。键盘收起后该位置
+// 仍是合法滚动位，不回滚、不留错位；失焦或编辑
+// 器关闭时 tick 自检自停，blur 监听再兜底停表。
+var neKbTimer = 0, neKbTa = null, neKbEl = null;
+// 平滑补间（-v163b5）：scrollTop 的写入改走 rAF
+// 逐帧趋近，时长 280ms、easeOutCubic（与平滑回
+// 顶 uScrollTop 同一缓动）。tick 仍按 120ms 拍实
+// 测几何算绝对目标：已在向同一目标补间则不重启、
+// 不排队；目标变了（键盘还在长高）就从当前位顺
+// 势改向；材料门内的小差直接落位，终帧精确写目
+// 标值。豁免在补间开始时按全程置位、逐帧再刷新，
+// 覆盖整个动画期。用户手动滚动让路与平滑回顶同
+// 一口径：wheel/touchstart 一到先取消进行中的补
+// 间，不让动画跟手指对着干（看守本身仍按拍继续
+// 校正，与 -v163b4 的持续照顾口径一致）；失焦或
+// 编辑器关闭时 neKbStop 连补间一并停。
+// 用户接管（-v163b7）：与管理台 pkb 同口径——
+// 持续校正没有出口时，聚焦中拖动 #uscroll 会被
+// 看守逐拍拉回、键盘也不收。本轮加接管判定：
+// 真实手势开窗内、非程序写入的滚动位移逐事件
+// 累计（经全页唯一 scroll 监听头部的
+// neKbOnScroll 钩子接入，不新增 scroll 监听），
+// 单次手势累计超过 NEKB_TAKEOVER_PX 即主动
+// 失焦（键盘随之收起）、停看守停补间，本次
+// 会话不再校正。阈值 -v163b7 初版为 32px，
+// -v163b8 与 pkb 同步降到与本页材料门同量级
+// 的 2px：真实手动拖动一产生实际位移就让
+// 位；2px 以内不触发、纯点按不失焦。程序写
+// 入逐次记位（neKbProgY/neKbProgAt）并有
+// progScrollUntil 豁免，补间自身位移绝不误判；
+// 手势窗内 tick 不发起校正。失焦无数据副作
+// 用：备注的保存/取消都是显式按钮，blur 只停
+// 看守，编辑器不关、草稿不丢，点回输入框即重
+// 新聚焦、看守重启。
+// 批 C 修正（中 3）：与管理台 pkb 同口径——接管
+// 失焦只认触摸来源的手势窗（neKbTouchUntil），
+// wheel 开的窗不再累计触发接管，桌面端滚轮滚动
+// 不再误失焦；触摸路径语义一字未动。
+var NEKB_DUR = 280;
+var neKbAnim = 0, neKbFrom = 0, neKbTo = 0, neKbT0 = 0;
+var NEKB_TAKEOVER_PX = 2;
+var neKbUsrAcc = 0, neKbLastY = 0, neKbHoldUntil = 0, neKbProgY = -1, neKbProgAt = 0;
+var neKbTouchUntil = 0;
+function neKbAnimStop() {
+  if (neKbAnim) { cancelAnimationFrame(neKbAnim); neKbAnim = 0; }
+}
+window.addEventListener('wheel', neKbAnimStop, { passive: true });
+window.addEventListener('touchstart', neKbAnimStop, { passive: true });
+function neKbGesture(ev) {
+  var now = Date.now();
+  if (now > neKbHoldUntil) neKbUsrAcc = 0;
+  neKbHoldUntil = now + (ev && ev.type === 'wheel' ? 600 : 5000);
+  if (ev && ev.type === 'touchstart') neKbTouchUntil = now + 5000;
+  neKbLastY = uScr.scrollTop || 0;
+}
+function neKbGestureEnd() { neKbHoldUntil = Date.now() + 900; neKbTouchUntil = Date.now() + 900; }
+window.addEventListener('touchstart', neKbGesture, { passive: true });
+window.addEventListener('touchend', neKbGestureEnd, { passive: true });
+window.addEventListener('touchcancel', neKbGestureEnd, { passive: true });
+window.addEventListener('wheel', neKbGesture, { passive: true });
+function neKbOnScroll() {
+  var y = uScr.scrollTop || 0;
+  var dy = y - neKbLastY;
+  neKbLastY = y;
+  if (!neKbTa) { neKbUsrAcc = 0; return; }
+  var now = Date.now();
+  if (now < progScrollUntil && now - neKbProgAt < 600 && Math.abs(y - neKbProgY) <= 1) return;
+  if (now > neKbHoldUntil) return;
+  if (now <= neKbTouchUntil) {
+    neKbUsrAcc += Math.abs(dy);
+    if (neKbTouchUntil < now + 600) neKbTouchUntil = now + 600;
+  }
+  if (neKbHoldUntil < now + 600) neKbHoldUntil = now + 600;
+  if (neKbUsrAcc > NEKB_TAKEOVER_PX) neKbTakeover();
+}
+function neKbTakeover() {
+  var ta = neKbTa;
+  neKbStop();
+  if (ta && ta.blur) ta.blur();
+}
+function neKbStop() {
+  if (neKbTimer) { clearInterval(neKbTimer); neKbTimer = 0; }
+  neKbAnimStop();
+  neKbTa = null; neKbEl = null;
+}
+function neKbWatch(ta, ne) {
+  neKbStop();
+  neKbTa = ta; neKbEl = ne;
+  neKbUsrAcc = 0; neKbHoldUntil = 0; neKbTouchUntil = 0;
+  neKbLastY = uScr.scrollTop || 0;
+  neKbProgY = neKbLastY; neKbProgAt = Date.now();
+  neKbTimer = setInterval(neKbTick, 120);
+  neKbTick();
+}
+function neKbScrollTo(target) {
+  var cur = uScr.scrollTop || 0;
+  if (neKbAnim && neKbTo === target) return;
+  if (Math.abs(target - cur) <= 2) {
+    neKbAnimStop();
+    if (target !== cur) { progScrollUntil = Date.now() + 400; uScr.scrollTop = target; neKbProgY = target; neKbProgAt = Date.now(); }
+    return;
+  }
+  neKbFrom = cur; neKbTo = target; neKbT0 = 0;
+  progScrollUntil = Date.now() + NEKB_DUR + 200;
+  if (!neKbAnim) neKbAnim = requestAnimationFrame(neKbStep);
+}
+function neKbStep(ts) {
+  neKbAnim = 0;
+  if (!neKbTa) return;
+  if (!neKbT0) neKbT0 = ts;
+  var p = Math.min(1, (ts - neKbT0) / NEKB_DUR);
+  var e = 1 - Math.pow(1 - p, 3);
+  progScrollUntil = Date.now() + 400;
+  uScr.scrollTop = p >= 1 ? neKbTo : Math.round(neKbFrom + (neKbTo - neKbFrom) * e);
+  neKbProgY = uScr.scrollTop || 0; neKbProgAt = Date.now();
+  if (p < 1) neKbAnim = requestAnimationFrame(neKbStep);
+}
+function neKbTick() {
+  var ta = neKbTa, ne = neKbEl;
+  if (!ta || !ne || document.activeElement !== ta || !ne.classList.contains('open')) { neKbStop(); return; }
+  if (Date.now() < neKbHoldUntil) return;
+  var cr = uScr.getBoundingClientRect();
+  var visH = window.visualViewport ? Math.round(window.visualViewport.height) : window.innerHeight;
+  var visBot = Math.min(cr.bottom, visH);
+  var er = ne.getBoundingClientRect();
+  var dy = 0;
+  if (er.bottom > visBot - 12) dy = Math.ceil(er.bottom - (visBot - 12));
+  else if (er.top < cr.top + 8) dy = Math.floor(er.top - (cr.top + 8));
+  if (Math.abs(dy) <= 2) return;
+  neKbScrollTo(Math.max(0, (uScr.scrollTop || 0) + dy));
+}
+// 未保存草稿口径（第十一轮修复批 C，中 5）：外壳
+// 切页签前同源询问本页的 __hasUnsavedDraft。备注
+// 编辑器打开且内容改过（与打开时存下的 data-orig
+// 比对，两边都 trim，与保存口径一致）才算脏；搜
+// 索词、筛选等页面状态不算草稿。
+window.__hasUnsavedDraft = function () {
+  var tas = document.querySelectorAll('.ne.open textarea');
+  for (var i = 0; i < tas.length; i++) {
+    var orig = tas[i].getAttribute('data-orig') || '';
+    if (tas[i].value.trim() !== orig.trim()) return true;
+  }
+  return false;
+};
 var listLoading = false;
 function showListLoading() {
   listLoading = true;
@@ -19370,7 +22875,7 @@ function loadUsers() {
     .then(function (d) {
       if (mySeq !== loadSeq) return;
       if (!d.ok) {
-        document.getElementById('list').innerHTML = '<div class="empty">加载失败：无权访问或链接已过期，请回主菜单重新打开。</div>';
+        document.getElementById('list').innerHTML = '<div class="empty">加载失败：' + (APPMODE ? '会话已失效，请关闭小程序后重新打开，或点小程序顶部的「重新进入」。' : '无权访问或链接已过期，请回主菜单重新打开。') + '</div>';
         showListDone();
         return;
       }
@@ -19439,7 +22944,7 @@ function loadUsers() {
     })
     .catch(function () {
       if (mySeq !== loadSeq) return;
-      document.getElementById('list').innerHTML = '<div class="empty">加载失败，请回主菜单重新打开。</div>';
+      document.getElementById('list').innerHTML = '<div class="empty">加载失败，' + (APPMODE ? '请关闭小程序后重新打开，或点小程序顶部的「重新进入」。' : '请回主菜单重新打开。') + '</div>';
       showListDone();
     });
 }
@@ -19452,7 +22957,7 @@ function resetAndLoad() {
   loadUsers();
 }
 
-var ERROR_TEXT = { unauthorized: '链接已过期，重新发送 /start 换新菜单', 'too large': '内容太长', 'bad json': '请求格式错误', 'bad userId': '参数错误', nonce_invalid: '操作凭据已失效，请重试' };
+var ERROR_TEXT = { unauthorized: APPMODE ? '会话已失效，请关闭小程序后重新打开，或点小程序顶部的「重新进入」。' : '链接已过期，重新发送 /start 换新菜单', 'too large': '内容太长', 'bad json': '请求格式错误', 'bad userId': '参数错误', nonce_invalid: '操作凭据已失效，请重试' };
 function translateError(d) {
   if (d && d.error && ERROR_TEXT[d.error]) d.error = ERROR_TEXT[d.error];
   return d;
@@ -19575,6 +23080,8 @@ function render() {
     ta.maxLength = 500;
     ta.placeholder = '给这个访客写点备注（仅管理员可见）…';
     ne.appendChild(ta);
+    ta.addEventListener('focus', function () { neKbWatch(ta, ne); });
+    ta.addEventListener('blur', function () { neKbStop(); });
     var nerow = document.createElement('div');
     nerow.className = 'row';
     var sv = document.createElement('button');
@@ -19613,20 +23120,18 @@ function render() {
     var nb = document.createElement('button');
     nb.className = 'ntb';
     nb.textContent = '📝 备注';
-    nb.onclick = function () { ta.value = u.note || ''; ne.className = 'ne open'; ta.focus(); };
+    nb.onclick = function () { ta.value = u.note || ''; ta.setAttribute('data-orig', u.note || ''); ne.className = 'ne open'; ta.focus(); neKbWatch(ta, ne); };
     ops.appendChild(nb);
     if (u.topic && u.topic_id && GROUP_C) {
       var jb = document.createElement('button');
       jb.className = 'ntb';
       jb.textContent = '💬 话题';
       jb.onclick = function () {
-        var url = 'https://t.me/c/' + GROUP_C + '/' + u.topic_id;
-        if (window.Telegram && Telegram.WebApp && Telegram.WebApp.openTelegramLink) Telegram.WebApp.openTelegramLink(url);
-        else window.open(url, '_blank');
+        openTopicLink('https://t.me/c/' + GROUP_C + '/' + u.topic_id, jb);
       };
       ops.appendChild(jb);
     }
-    if (u.state !== 'verified') {
+    if (u.state !== 'verified' && u.state !== 'blocked' && !u.botblocked) {
       var pb = document.createElement('button');
       pb.className = 'ntb';
       var passLive = u.passExp && u.passExp > Date.now();
@@ -19653,7 +23158,7 @@ function render() {
     var tb = document.createElement('button');
     tb.className = 'ntb';
     tb.textContent = tOn ? '↩️ 取消信任' : '🤝 信任';
-    tb.title = '🤝 信任：免验证、免限流与类型过滤、免超时清理（关键词封禁同样豁免）';
+    tb.title = '🤝 信任：免验证、免限流与类型过滤、免超时清理（关键词自动拉黑同样豁免）';
     tb.onclick = function () {
       tb.disabled = true;
       act(u.id, 'trust', false, undefined, { trust: !tOn }).then(function (d) {
@@ -19667,12 +23172,12 @@ function render() {
         } else toast('操作失败：' + (d.error || ''));
       });
     };
-    ops.appendChild(tb);
+    if (!(u.state === 'blocked' && !tOn)) ops.appendChild(tb);
     var bOn = u.state === 'blocked';
     var bb = document.createElement('button');
     bb.className = 'ntb';
-    bb.textContent = bOn ? '✅ 解封' : '🚫 屏蔽';
-    bb.title = '屏蔽后对方发来的新消息会被立即删掉并丢弃，不再转发';
+    bb.textContent = bOn ? '✅ 除黑' : '🚫 拉黑';
+    bb.title = '拉黑后对方发来的新消息会被立即删掉并丢弃，不再转发';
     bb.onclick = function () {
       bb.disabled = true;
       act(u.id, 'block', false, undefined, { block: !bOn }).then(function (d) {
@@ -19680,13 +23185,13 @@ function render() {
         if (d.ok) {
           if (!bOn) { u._st = u.state; u.state = 'blocked'; }
           else { u.state = u._st || (u.passExp ? 'pending_verification' : 'verified'); delete u._st; }
-          toast(!bOn ? '已屏蔽该访客' : '已解除屏蔽');
+          toast(!bOn ? '已拉黑该访客' : '已为该访客除黑');
           render();
         } else toast('操作失败：' + (d.error || ''));
       });
     };
     ops.appendChild(bb);
-    ops.appendChild(rb);
+    if (u.state === 'verified') ops.appendChild(rb);
     var db = document.createElement('button');
     db.className = 'del';
     db.textContent = '🗑 删除';
@@ -20955,7 +24460,7 @@ function statsFail() {
   box.textContent = '';
   var e = document.createElement('div');
   e.className = 'sloading';
-  e.textContent = '统计加载失败（不影响访客列表）';
+  e.textContent = APPMODE ? '统计加载失败，请稍后重试；若反复失败，可能是会话已失效，请关闭小程序后重新打开。' : '统计加载失败（不影响访客列表）';
   box.appendChild(e);
 }
 
@@ -20985,8 +24490,8 @@ function loadStats() {
         stile(d.users.total, '访客总数', null, 'all'),
         stile(d.users.verified, '已验证', null, 'verified'),
         stile(d.users.pending, '待验证', null, 'pending'),
-        stile(d.users.blocked, '已屏蔽', null, 'blocked'),
-        stile(d.users.botBlocked, '被屏蔽', null, 'botblocked'),
+        stile(d.users.blocked, '已拉黑', null, 'blocked'),
+        stile(d.users.botBlocked, '被拉黑', null, 'botblocked'),
         stile(d.users.fresh, '未开始', null, 'fresh'),
         stile(d.users.trusted, '已信任', null, 'trusted'),
         stile(d.users.withTopic, '有话题', null, 'topic'),
@@ -21322,7 +24827,7 @@ window.addEventListener('resize', function () {
 });
 ufPosInit();
 </script>
-${expiryBannerScript(pageCtx.botUsername)}
+${pageCtx.appMode ? '' : expiryBannerScript(pageCtx.botUsername)}
 </body>
 </html>`;
 }
@@ -22594,177 +26099,220 @@ export default {
     // 请求级访客行缓存（见 dbUserGet）：浅拷贝一份
     // env 并挂空 Map，本请求的全部处理（含 waitUntil
     // 续跑）共用这份 env，缓存随请求结束自然释放。
-    env = { ...env, __userRowCache: new Map() };
+    env = { ...env, __userRowCache: new Map(), __linkEpochCache: new Map() };
 
     const requestUrl = new URL(request.url);
 
-    if (
-      request.method === 'GET' &&
-      requestUrl.pathname === '/verify'
-    ) {
-      return handleVerifyPage(
-        request,
-        env
-      );
-    }
+    try {
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/api/version'
+      ) {
+        // 自更新部署后自检用：只回当前运行代码的版本
+        // 号（版本号在菜单与仓库里本就是公开信息）。
+        return Response.json(
+          { ok: true, version: BOT_VERSION },
+          {
+            headers: {
+              'cache-control': 'no-store'
+            }
+          }
+        );
+      }
 
-    if (
-      request.method === 'POST' &&
-      requestUrl.pathname ===
-        '/verify/confirm'
-    ) {
-      return handleVerifyConfirm(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/verify'
+      ) {
+        return await handleVerifyPage(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'GET' &&
-      requestUrl.pathname === '/pass'
-    ) {
-      return handlePassPage(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname ===
+          '/verify/confirm'
+      ) {
+        return await handleVerifyConfirm(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'POST' &&
-      requestUrl.pathname === '/pass/confirm'
-    ) {
-      return handlePassConfirm(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/pass'
+      ) {
+        return await handlePassPage(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'GET' &&
-      requestUrl.pathname === '/users'
-    ) {
-      return handleUserListPage(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/pass/confirm'
+      ) {
+        return await handlePassConfirm(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'GET' &&
-      requestUrl.pathname === '/api/users'
-    ) {
-      return withNoStore(handleUserListApi(request, env));
-    }
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/users'
+      ) {
+        return await handleUserListPage(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'GET' &&
-      requestUrl.pathname === '/api/stats'
-    ) {
-      return withNoStore(handleStatsApi(request, env));
-    }
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/api/users'
+      ) {
+        return await withNoStore(handleUserListApi(request, env));
+      }
 
-    if (
-      request.method === 'GET' &&
-      requestUrl.pathname === '/panel'
-    ) {
-      return handlePanelPage(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/api/stats'
+      ) {
+        return await withNoStore(handleStatsApi(request, env));
+      }
 
-    if (
-      request.method === 'GET' &&
-      requestUrl.pathname === '/guide'
-    ) {
-      return handleGuidePage(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/panel'
+      ) {
+        return await handlePanelPage(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'GET' &&
-      requestUrl.pathname === '/api/config'
-    ) {
-      return withNoStore(handleConfigApi(request, env));
-    }
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/guide'
+      ) {
+        return await handleGuidePage(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'POST' &&
-      requestUrl.pathname === '/api/config/set'
-    ) {
-      return handleConfigSet(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/app'
+      ) {
+        return await handleAppShellPage();
+      }
 
-    if (
-      request.method === 'POST' &&
-      requestUrl.pathname === '/api/config/toggle'
-    ) {
-      return handleConfigToggle(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/api/app-auth'
+      ) {
+        return await withNoStore(handleAppAuth(request, env));
+      }
 
-    if (
-      request.method === 'POST' &&
-      requestUrl.pathname === '/api/config/list'
-    ) {
-      return handleConfigList(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/api/config'
+      ) {
+        return await withNoStore(handleConfigApi(request, env));
+      }
 
-    if (
-      request.method === 'POST' &&
-      requestUrl.pathname === '/api/config/pause'
-    ) {
-      return handleConfigPause(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/api/config/set'
+      ) {
+        return await handleConfigSet(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'POST' &&
-      requestUrl.pathname === '/api/users/action'
-    ) {
-      return handleUserListAction(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/api/config/toggle'
+      ) {
+        return await handleConfigToggle(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'POST' &&
-      requestUrl.pathname === '/api/nonce'
-    ) {
-      return handleNonceMint(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/api/config/list'
+      ) {
+        return await handleConfigList(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'POST' &&
-      requestUrl.pathname === '/api/config/revoke-links'
-    ) {
-      return handleRevokeLinks(
-        request,
-        env
-      );
-    }
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/api/config/pause'
+      ) {
+        return await handleConfigPause(
+          request,
+          env
+        );
+      }
 
-    if (
-      request.method === 'GET' &&
-      requestUrl.pathname === '/api/audit'
-    ) {
-      return withNoStore(handleAuditApi(request, env));
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/api/users/action'
+      ) {
+        return await handleUserListAction(
+          request,
+          env
+        );
+      }
+
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/api/nonce'
+      ) {
+        return await handleNonceMint(
+          request,
+          env
+        );
+      }
+
+      if (
+        request.method === 'POST' &&
+        requestUrl.pathname === '/api/config/revoke-links'
+      ) {
+        return await handleRevokeLinks(
+          request,
+          env
+        );
+      }
+
+      if (
+        request.method === 'GET' &&
+        requestUrl.pathname === '/api/audit'
+      ) {
+        return await withNoStore(handleAuditApi(request, env));
+      }
+    } catch (error) {
+      // 鉴权存储（epoch）读取失败的受控降级（第十一轮
+      // 审计中 4）：API 回 503 JSON、页面回友好错误
+      // 页；其余异常照旧上抛，不改变任何既有失败形态。
+      if (error?.code === 'AUTH_STORE_UNAVAILABLE') {
+        return authStoreUnavailableResponse(
+          requestUrl.pathname
+        );
+      }
+
+      throw error;
     }
 
     if (request.method === 'GET') {
@@ -22864,6 +26412,17 @@ export default {
     if (Math.random() < 0.01) {
       ctx.waitUntil(
         maybeCheckForUpdates(env)
+      );
+
+      ctx.waitUntil(
+        selfUpdateRelayStep(env, requestUrl.origin, true)
+      );
+    } else {
+      // 自更新接力确认：每个请求都搭载一步（无进行
+      // 中记录时只是一次点读即退），确认进度靠路过
+      // 的请求接力推进，不依赖任何单次调用的寿命。
+      ctx.waitUntil(
+        selfUpdateRelayStep(env, requestUrl.origin, false)
       );
     }
 
