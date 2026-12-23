@@ -38,8 +38,8 @@
       <p>在机器人菜单内点一下即可自动拉取最新 Release 并部署；上线后自动自检，失败自动回滚上一版，也支持随时手动回滚。</p>
     </td>
     <td width="50%">
-      <h3>📱 三页合一主小程序</h3>
-      <p>通过 BotFather 配置 Main App 后，可直接从聊天列表或机器人资料页打开；采用 <b>GEEK 珊瑚红 × PCB 电路</b>品牌视觉，集成<b>访客列表、网页管理台、新手引导</b>三页，支持陶瓷白 / 暗夜硅片双主题切换与自动续期。</p>
+      <h3>📱 三页合一主小程序（管理员专属隔离）</h3>
+      <p>自动通过 <code>setChatMenuButton</code> 仅在主管理员私聊左下角挂载「管理台」按钮，访客侧不展示小程序入口；采用 <b>GEEK 珊瑚红 × PCB 电路</b>品牌视觉，集成<b>访客列表、网页管理台、新手引导</b>三页，支持双主题切换、自动续期与访客误入友好引导。</p>
     </td>
   </tr>
   <tr>
@@ -151,7 +151,7 @@ flowchart LR
     W <-->|"用户状态 / 话题映射 / 配置<br/>(不存消息正文)"| D1[("🗄️ Cloudflare D1<br/>SQLite")]
     W <-->|"Turnstile 校验"| CF["🛡️ Cloudflare Turnstile"]
     W <-->|"独立话题双向中继"| G["💬 管理员超级群 (Topics)"]
-    W <-->|"签名链接 / Main App (/app)"| M["📱 主小程序 & 网页管理台"]
+    W <-->|"签名链接 / 管理员专属小程序 (/app)"| M["📱 主小程序 & 网页管理台"]
 ```
 
 ---
@@ -203,9 +203,11 @@ curl -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/setWebhook" \
 
 返回 `{"ok":true,"result":true}` 即成功，可执行 `curl "https://api.telegram.org/bot$TG_BOT_TOKEN/getWebhookInfo"` 自查状态。随后用主管理员账号**私聊机器人**发送 `/start` 即可唤出主菜单。
 
-### 5. 配置主小程序入口（推荐）
+### 5. 使用主小程序入口（自动注册，无需配置 Main App）
 
-在 [@BotFather](https://t.me/BotFather) 中进入 `/mybots` → 选择机器人 → `Bot Settings` → `Main App` → 填入 `https://<你的Worker域名>/app`。配置后即可直接从聊天列表或机器人资料页点击「打开」进入三页合一主小程序。
+部署完成且机器人收到首次请求（或主管理员私聊发送 `/start`）后，Worker 会自动调用 `setChatMenuButton` **仅在主管理员的私聊输入框左下角**挂载常驻「管理台」按钮，一键打开 `/app` 三页合一主小程序；访客侧保持普通对话界面，不会看到「打开」按钮。
+
+> **提示**：如果你此前在 [@BotFather](https://t.me/BotFather) 中手动配置过全局 `Main App`（`/mybots` → 选择机器人 → `Bot Settings` → `Main App`），Telegram 会向所有访客在聊天列表显示「打开」按钮，建议在 BotFather 中将其停用或移除。即便保留，普通访客误点进入 `/app` 后也会看到简洁的状态提示与「返回聊天」按钮，不会暴露后台页签或弹出报错。
 
 ### 6. 升级版本
 

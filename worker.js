@@ -282,6 +282,8 @@ const USER_UPDATE_FIELDS = new Set([
 
 let migrationPromise = null;
 let botCommandsPromise = null;
+let botMenuButtonOrigin = '';
+let botMenuButtonPromise = null;
 
 async function ensureBotCommands(env) {
   if (botCommandsPromise) {
@@ -455,6 +457,89 @@ async function ensureBotCommands(env) {
   });
 
   return botCommandsPromise;
+}
+
+// 为单个主管理员私聊挂载左下角「管理台」小程序入口按钮：
+// 仅在存在 https:// 公网地址时调用（Telegram 要求 web_app URL 必须为 HTTPS）。
+async function setAdminMenuButton(env, adminId, appOrigin) {
+  if (!appOrigin || !appOrigin.startsWith('https://')) {
+    return;
+  }
+
+  await telegramApi(
+    env.BOT_TOKEN,
+    'setChatMenuButton',
+    {
+      chat_id: adminId,
+      menu_button: {
+        type: 'web_app',
+        text: '管理台',
+        web_app: {
+          url: `${appOrigin}/app`
+        }
+      }
+    }
+  );
+}
+
+// 菜单按钮按身份隔离注册：全局默认保持普通命令按钮，避免访客端出现
+// 小程序入口；仅为主管理员私聊单独注册左下角「管理台」web_app 按钮。
+// 按域名缓存 Promise，单名管理员失败（如尚未私聊过机器人）不拖垮全局。
+async function ensureBotMenuButtons(env, requestOrigin = '') {
+  const appOrigin = getPublicOrigin(requestOrigin, env);
+  const canSetWebApp = Boolean(
+    appOrigin && appOrigin.startsWith('https://')
+  );
+  const cacheKey = canSetWebApp ? appOrigin : '__default_only__';
+
+  if (botMenuButtonPromise && botMenuButtonOrigin === cacheKey) {
+    return botMenuButtonPromise;
+  }
+
+  const run = (async () => {
+    await telegramApi(
+      env.BOT_TOKEN,
+      'setChatMenuButton',
+      {
+        menu_button: {
+          type: 'commands'
+        }
+      }
+    );
+
+    if (!canSetWebApp) {
+      return;
+    }
+
+    const adminIds = getPrimaryAdminIds(env);
+
+    await Promise.all(
+      adminIds.map((adminId) =>
+        setAdminMenuButton(env, adminId, appOrigin).catch((error) => {
+          console.warn(
+            '为主管理员注册小程序菜单按钮失败：',
+            adminId,
+            error?.message || error
+          );
+        })
+      )
+    );
+  })().catch((error) => {
+    if (botMenuButtonOrigin === cacheKey) {
+      botMenuButtonPromise = null;
+      botMenuButtonOrigin = '';
+    }
+
+    console.error(
+      '注册机器人菜单按钮失败：',
+      error?.message || error
+    );
+  });
+
+  botMenuButtonOrigin = cacheKey;
+  botMenuButtonPromise = run;
+
+  return run;
 }
 
 
@@ -5972,6 +6057,17 @@ ${versionLine}${pauseLine}
     env
   );
 
+  // 主管理员新发 /start 打开主菜单时顺手补挂左下角「管理台」按钮，
+  // 兜底冷启动注册时管理员尚未开启私聊的场景。
+  if (
+    !messageId &&
+    listOrigin &&
+    listOrigin.startsWith('https://') &&
+    isPrimaryAdmin(chatId, env)
+  ) {
+    setAdminMenuButton(env, chatId, listOrigin).catch(() => {});
+  }
+
   if (listOrigin) {
     if (menuButtons.panel) keyboard.push([
       {
@@ -9222,10 +9318,63 @@ function appAuthFailedResponse() {
   );
 }
 
+// 供 /api/app-auth 为已通过 Telegram initData 验签的非主管理员读取访客态：
+// 纯只读（绝不建空档案、不触发 getPauseState 翻牌副作用），且对已拉黑访客
+// 返回中性 chat 态，不通过小程序泄露拉黑或熔断状态。
+async function readVisitorAppStatus(userId, env) {
+  let user = null;
+
+  try {
+    user = await dbUserGet(userId, env);
+  } catch (error) {
+    console.warn(
+      '读取小程序访客状态失败：',
+      error?.message || error
+    );
+
+    return { status: 'chat', paused: false };
+  }
+
+  if (user?.is_blocked) {
+    return { status: 'chat', paused: false };
+  }
+
+  let paused = false;
+
+  try {
+    const rawPause = await dbConfigGet(PAUSE_STATE_KEY, env);
+
+    if (rawPause) {
+      const ps = safeJsonParse(rawPause, null);
+
+      if (!ps || typeof ps !== 'object' || !ps.episode) {
+        paused = true;
+      } else {
+        const until = Number(ps.until || 0);
+        paused = !until || Date.now() < until;
+      }
+    }
+  } catch (_) {
+    paused = false;
+  }
+
+  const verified = Boolean(
+    user &&
+      (user.user_state === USER_STATE.VERIFIED || user.is_trusted)
+  );
+
+  return {
+    status: verified ? 'verified' : 'pending',
+    paused
+  };
+}
+
 // POST /api/app-auth：主小程序唯一的登录入口。只认
 // Telegram initData 验签——没有任何查询参数、备用口
-// 令或链接签名旁路；验签通过且为主管理员（与管理台
-// 同口径，协管员与访客一律拒）才签发 6 小时会话凭据。
+// 令或链接签名旁路；未通过验签（缺数据 / 假签名 /
+// 已过期）一律 403 统一报错；验签合法后按身份分流：
+// 主管理员签发 6 小时会话凭据，非主管理员（访客/协管）
+// 不签发后台凭据，改为返回只读访客状态供页面展示友好引导。
 async function handleAppAuth(request, env) {
   // 与同文件其余网页 POST 同口径的请求体上限（低
   // 7）：先过体积再读体，不让超大 JSON 白吃解析。
@@ -9260,10 +9409,9 @@ async function handleAppAuth(request, env) {
 
   const initData = String(body?.initData || '');
 
-  // 验签四路结论（数据坏 / 签名假 / 已过期 / 非管理
-  // 员）对外一律同一状态码与同一文案，不给未鉴权者
-  // 区分 initData 真伪、新鲜度与管理员资格的预言机
-  // （低 8）；具体原因只记服务端日志。
+  // 未通过验签（数据坏 / 签名假 / 已过期）对外一律同一状态码与
+  // 同一文案，不给未鉴权者区分 initData 真伪与新鲜度的预言机；
+  // 具体原因只记服务端日志。
   if (!initData) {
     console.warn('小程序验签失败：bad_data（缺 initData）');
 
@@ -9282,9 +9430,16 @@ async function handleAppAuth(request, env) {
   }
 
   if (!isPrimaryAdmin(verdict.userId, env)) {
-    console.warn('小程序验签失败：not_admin');
+    const visitor = await readVisitorAppStatus(
+      verdict.userId,
+      env
+    );
 
-    return appAuthFailedResponse();
+    return Response.json({
+      ok: true,
+      role: 'visitor',
+      ...visitor
+    });
   }
 
   const session = await mintAppSession(verdict.userId, env);
@@ -9292,7 +9447,12 @@ async function handleAppAuth(request, env) {
   // exp 与 e 同值（会话到期毫秒），供外壳按到期时
   // 刻排续期定时器与到期看门狗（第十一轮修复批 B
   // 中 1）。
-  return Response.json({ ok: true, ...session, exp: session.e });
+  return Response.json({
+    ok: true,
+    role: 'admin',
+    ...session,
+    exp: session.e
+  });
 }
 
 // ============================================================================
@@ -9520,14 +9680,16 @@ p, li { text-wrap: pretty; }
 
 const GEEK_THEME_SYNC_SCRIPT = `<script>(function(){var r=document.documentElement;var m=window.matchMedia?window.matchMedia('(prefers-color-scheme: dark)'):null;function setT(t){if(t==='light'||t==='dark')r.setAttribute('data-theme',t);}function pick(){try{var p=new URLSearchParams(location.search).get('theme');if(p==='light'||p==='dark')return p;}catch(e){}var tg=window.Telegram&&window.Telegram.WebApp;if(tg&&(tg.colorScheme==='light'||tg.colorScheme==='dark'))return tg.colorScheme;return (m&&m.matches)?'dark':'light';}setT(pick());if(m&&m.addEventListener){m.addEventListener('change',function(){if(!new URLSearchParams(location.search).get('theme'))setT(pick());});}var tg=window.Telegram&&window.Telegram.WebApp;if(tg&&tg.onEvent){try{tg.onEvent('themeChanged',function(){setT(pick());});}catch(e){}}window.addEventListener('message',function(ev){try{if(!ev||ev.origin!==location.origin||!ev.data||ev.data.type!=='geek-theme')return;setT(ev.data.theme);}catch(e){}});})();</script>`;
 
-// GET /app：主小程序外壳（BotFather 里填的地址就是
-// 它）。外壳本身不带任何凭据即可打开，真正的门是页
-// 面起来后把 Telegram initData 回传 /api/app-auth 验
-// 签换会话凭据；没有 initData（普通浏览器直开）只显
-// 示「请在 Telegram 中打开」提示。三页以 iframe 承
-// 载、凭据走查询串——与签名链接打开三页时完全一致
-// 的传参方式，页面脚本零感知。内嵌脚本刻意不用任何
-// 反斜杠转义序列（外层是模板字面量，转义会被煮熟）。
+// GET /app：主小程序外壳（管理员左下角「管理台」按钮
+// 及兼容已配置 BotFather Main App 的入口）。外壳本身不
+// 带任何凭据即可打开，真正的门是页面起来后把 Telegram
+// initData 回传 /api/app-auth 验签分流：未确认主管理员
+// 身份前默认隐藏 CONSOLE 徽标与三页签；主管理员验签通
+// 过后展开三页合一管理台（iframe 承载）；普通访客误入
+// 则呈现简洁友好的状态与「返回聊天」引导卡；没有
+// initData（普通浏览器直开）只显示「请在 Telegram 中打
+// 开」提示。内嵌脚本刻意不用任何反斜杠转义序列（外层是
+// 模板字面量，转义会被煮熟）。
 function buildAppShellPage() {
   return `<!doctype html>
 <html lang=\"zh-CN\">
@@ -9535,7 +9697,7 @@ function buildAppShellPage() {
 <meta charset=\"utf-8\">
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">
 <meta name=\"color-scheme\" content=\"light dark\">
-<title>GEEK 机器人管理</title>
+<title>GEEK 机器人</title>
 <script src=\"https://telegram.org/js/telegram-web-app.js\" onerror=\"window.__tgSdkFailed=1\"></script>
 <style>
 * { box-sizing: border-box; }
@@ -9543,16 +9705,18 @@ ${GEEK_UI_BASE_CSS}
 html, body { margin: 0; padding: 0; height: 100%; background-color: var(--gk-bg); }
 body { display: flex; flex-direction: column; }
 #apphead { flex: 0 0 auto; background: var(--gk-header-bg); border-bottom: 1px solid var(--gk-border); padding: max(8px, env(safe-area-inset-top, 0px)) 12px 10px; -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); position: relative; z-index: 2; }
-#appbrand { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; min-height: 28px; }
+#appbrand { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; }
 .gk-brand-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .gk-brand-pill { font-family: var(--gk-mono); font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--gk-brand-text); background: var(--gk-brand-soft); border: 1px solid var(--gk-brand-border); padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
+#apppill[hidden], #apptabs[hidden], #appvisitor[hidden], #appvbadge[hidden], #appvhint[hidden] { display: none; }
 #apptheme { position: relative; width: 32px; height: 32px; border-radius: 999px; border: 1px solid var(--gk-border); background: var(--gk-surface-2); color: var(--gk-text-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; transition: background-color .18s ease, border-color .18s ease, color .18s ease, transform .12s ease; }
 #apptheme::after { content: ""; position: absolute; inset: -6px; }
 #apptheme:active { transform: scale(.93); }
-#apptabs { display: flex; gap: 6px; padding: 4px; border-radius: 14px; background: var(--gk-surface-2); border: 1px solid var(--gk-border); }
+#apptabs { display: flex; gap: 6px; margin-top: 8px; padding: 4px; border-radius: 14px; background: var(--gk-surface-2); border: 1px solid var(--gk-border); }
 #apptabs button { flex: 1 1 0; min-block-size: 38px; border: 0; border-radius: 10px; background: transparent; color: var(--gk-text-2); font-size: 14.5px; font-weight: 600; cursor: pointer; transition: background-color .18s ease, color .18s ease, box-shadow .18s ease, transform .12s ease; }
 #apptabs button:active { transform: scale(.98); }
 #apptabs button.on { background: var(--gk-brand-btn); color: #fff; box-shadow: var(--gk-brand-shadow); }
+#appmain { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
 #appmsg { padding: 36px 22px; font-size: 15px; line-height: 1.7; color: var(--gk-text-2); text-align: center; }
 #appframe { flex: 1 1 auto; width: 100%; border: 0; display: none; background: var(--gk-bg); opacity: 1; transition: opacity .28s ease; }
 #appbar { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: var(--gk-danger-bg); border-bottom: 1px solid var(--gk-danger-border); color: var(--gk-danger-text); font-size: 13.5px; line-height: 1.5; }
@@ -9568,30 +9732,59 @@ body { display: flex; flex-direction: column; }
 #appconfirm button { flex: 0 0 auto; min-block-size: 32px; padding: 0 13px; border: 0; border-radius: 999px; font-size: 13.5px; font-weight: 600; cursor: pointer; }
 #appconfirmgo { background: var(--gk-brand-btn); color: #fff; box-shadow: var(--gk-brand-shadow); }
 #appconfirmstay { background: var(--gk-surface); color: var(--gk-text); border: 1px solid var(--gk-border-strong); }
+#appvisitor { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; padding: 24px 18px max(24px, env(safe-area-inset-bottom, 0px)); }
+.v-card { width: 100%; max-width: 400px; background: var(--gk-surface); border: 1px solid var(--gk-border); border-radius: 20px; box-shadow: var(--gk-card-shadow); padding: 28px 22px 24px; text-align: center; }
+.v-icon { width: 56px; height: 56px; margin: 0 auto; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--gk-dim-border); background: var(--gk-dim-bg); color: var(--gk-dim-text); }
+.v-icon[data-tone="ok"] { border-color: var(--gk-ok-border); background: var(--gk-ok-bg); color: var(--gk-ok-text); }
+.v-icon[data-tone="pend"] { border-color: var(--gk-pend-border); background: var(--gk-pend-bg); color: var(--gk-pend-text); }
+.v-icon[data-tone="warn"] { border-color: var(--gk-warn-border); background: var(--gk-warn-bg); color: var(--gk-warn-text); }
+.v-badge { display: inline-flex; align-items: center; gap: 5px; margin-top: 12px; padding: 3px 10px; border-radius: 999px; font-size: 12.5px; font-weight: 600; background: var(--gk-ok-bg); border: 1px solid var(--gk-ok-border); color: var(--gk-ok-text); }
+.v-title { margin: 14px 0 8px; font-size: 19px; font-weight: 700; line-height: 1.35; color: var(--gk-text); }
+.v-desc { margin: 0; font-size: 14.5px; line-height: 1.7; color: var(--gk-text-2); }
+.v-btn { margin-top: 22px; width: 100%; min-block-size: 44px; padding: 10px 20px; border: 0; border-radius: 999px; background: var(--gk-brand-btn); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; box-shadow: var(--gk-brand-shadow); transition: transform .12s ease; }
+.v-btn:active { transform: scale(.98); }
+.v-hint { margin: 12px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--gk-text-3); }
+@media (forced-colors: active) {
+  .v-card { border: 1px solid CanvasText; box-shadow: none; }
+  .v-btn { border: 2px solid ButtonText; }
+}
 </style>
 </head>
 <body>
-<div id=\"apphead\">
+<header id=\"apphead\">
   <div id=\"appbrand\">
-    <div class=\"gk-brand-left\">${GEEK_BRAND_SVG_MARK}<span class=\"gk-brand-pill\">CONSOLE</span></div>
+    <div class=\"gk-brand-left\">${GEEK_BRAND_SVG_MARK}<span id=\"apppill\" class=\"gk-brand-pill\" hidden>CONSOLE</span></div>
     <button type=\"button\" id=\"apptheme\" title=\"切换深浅色主题\" aria-label=\"切换深浅色主题\"></button>
   </div>
-  <div id=\"apptabs\" role=\"tablist\" aria-label=\"主功能导航\">
+  <div id=\"apptabs\" role=\"tablist\" aria-label=\"主功能导航\" hidden>
     <button type=\"button\" role=\"tab\" data-tab=\"/users\">访客列表</button>
     <button type=\"button\" role=\"tab\" data-tab=\"/panel\">管理台</button>
     <button type=\"button\" role=\"tab\" data-tab=\"/guide\">新手引导</button>
   </div>
-</div>
-<div id=\"appmsg\">正在验证身份…</div>
-<div id=\"appbar\" hidden><span id=\"appbartext\"></span><button type=\"button\" id=\"appbarbtn\">重试</button></div>
-<div id=\"appretry\" hidden><div id=\"appretrytext\"></div><button type=\"button\" id=\"appretrybtn\">重试</button></div>
-<div id=\"appconfirm\" hidden><span id=\"appconfirmtext\"></span><button type=\"button\" id=\"appconfirmgo\">切换</button><button type=\"button\" id=\"appconfirmstay\">留下</button></div>
-<iframe id=\"appframe\" title=\"app\"></iframe>
+</header>
+<main id=\"appmain\">
+  <div id=\"appmsg\">正在加载…</div>
+  <div id=\"appbar\" role=\"alert\" hidden><span id=\"appbartext\"></span><button type=\"button\" id=\"appbarbtn\">重试</button></div>
+  <div id=\"appretry\" role=\"alert\" hidden><div id=\"appretrytext\"></div><button type=\"button\" id=\"appretrybtn\">重试</button></div>
+  <div id=\"appconfirm\" hidden><span id=\"appconfirmtext\"></span><button type=\"button\" id=\"appconfirmgo\">切换</button><button type=\"button\" id=\"appconfirmstay\">留下</button></div>
+  <section id=\"appvisitor\" aria-labelledby=\"appvtitle\" hidden>
+    <div class=\"v-card\">
+      <div id=\"appvicon\" class=\"v-icon\" data-tone=\"dim\"></div>
+      <div><span id=\"appvbadge\" class=\"v-badge\" hidden></span></div>
+      <h1 id=\"appvtitle\" class=\"v-title\"></h1>
+      <p id=\"appvdesc\" class=\"v-desc\"></p>
+      <button type=\"button\" id=\"appvclose\" class=\"v-btn\">返回聊天</button>
+      <p id=\"appvhint\" class=\"v-hint\" hidden>请点击页面右上角关闭按钮返回聊天。</p>
+    </div>
+  </section>
+  <iframe id=\"appframe\" title=\"管理后台内容\"></iframe>
+</main>
 <script>
 var creds = null;
 var credsExp = 0;
 var curTab = '/users';
 var bootState = 'boot';
+var pillEl = document.getElementById('apppill');
 var msgEl = document.getElementById('appmsg');
 var frame = document.getElementById('appframe');
 var barEl = document.getElementById('appbar');
@@ -9605,7 +9798,18 @@ var confirmEl = document.getElementById('appconfirm');
 var confirmTextEl = document.getElementById('appconfirmtext');
 var confirmGoBtn = document.getElementById('appconfirmgo');
 var confirmStayBtn = document.getElementById('appconfirmstay');
+var visitorEl = document.getElementById('appvisitor');
+var vIconEl = document.getElementById('appvicon');
+var vBadgeEl = document.getElementById('appvbadge');
+var vTitleEl = document.getElementById('appvtitle');
+var vDescEl = document.getElementById('appvdesc');
+var vCloseBtn = document.getElementById('appvclose');
+var vHintEl = document.getElementById('appvhint');
 var tabBtns = document.querySelectorAll('#apptabs button');
+var V_ICON_OK = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+var V_ICON_PEND = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.5l7 3v5.2c0 4.4-2.9 7.8-7 9.3-4.1-1.5-7-4.9-7-9.3V6.5l7-3Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 8.5v4M12 15.5h.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>';
+var V_ICON_WARN = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/><path d="M9.5 9v6M14.5 9v6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>';
+var V_ICON_CHAT = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 6.5A2.5 2.5 0 0 1 7.5 4h9A2.5 2.5 0 0 1 19 6.5v7A2.5 2.5 0 0 1 16.5 16H10l-4 3.5V16H7.5A2.5 2.5 0 0 1 5 13.5v-7Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
 var ERR_TEXT = {
   bad_data: '没能读到 Telegram 传来的身份信息，请关掉小程序后重新打开。',
   bad_hash: '身份校验没通过，请关掉小程序后重新打开。',
@@ -9664,10 +9868,61 @@ function showBar(text, fn) {
   barBtn.onclick = fn || null;
   barEl.hidden = false;
 }
+function setAdminChromeVisible(on) {
+  pillEl.hidden = !on;
+  tabsEl.hidden = !on;
+  document.title = on ? 'GEEK 机器人管理' : 'GEEK 机器人';
+}
+function showVisitor(status, paused) {
+  frameSeq++;
+  if (frameTimer) { clearTimeout(frameTimer); frameTimer = 0; }
+  setAdminChromeVisible(false);
+  hideBar();
+  hideConfirm();
+  hideRetry();
+  frame.style.display = 'none';
+  msgEl.style.display = 'none';
+  vBadgeEl.hidden = true;
+  vHintEl.hidden = true;
+  if (paused && status !== 'chat') {
+    vIconEl.setAttribute('data-tone', 'warn');
+    vIconEl.innerHTML = V_ICON_WARN;
+    vTitleEl.textContent = '当前暂停接待';
+    vDescEl.textContent = '机器人目前处于服务暂停状态，暂不接收新消息。服务恢复后回到聊天即可正常发送消息。';
+    if (status === 'verified') {
+      vBadgeEl.textContent = '已完成验证';
+      vBadgeEl.hidden = false;
+    }
+  } else if (status === 'verified') {
+    vIconEl.setAttribute('data-tone', 'ok');
+    vIconEl.innerHTML = V_ICON_OK;
+    vTitleEl.textContent = '已完成验证';
+    vDescEl.textContent = '无需在此页面操作，关闭页面回到与机器人的聊天窗口，直接发送消息即可。';
+  } else if (status === 'pending') {
+    vIconEl.setAttribute('data-tone', 'pend');
+    vIconEl.innerHTML = V_ICON_PEND;
+    vTitleEl.textContent = '请回到聊天完成验证';
+    vDescEl.textContent = '请关闭此页面，回到与机器人的聊天窗口发送 /start 或任意消息，按提示完成验证后即可开始对话。';
+  } else {
+    vIconEl.setAttribute('data-tone', 'dim');
+    vIconEl.innerHTML = V_ICON_CHAT;
+    vTitleEl.textContent = '请回到聊天窗口';
+    vDescEl.textContent = '请关闭此页面，直接回到与机器人的聊天窗口操作。';
+  }
+  visitorEl.hidden = false;
+}
+vCloseBtn.onclick = function () {
+  var tg = window.Telegram && window.Telegram.WebApp;
+  if (tg && typeof tg.close === 'function') {
+    try { tg.close(); return; } catch (e) {}
+  }
+  vHintEl.hidden = false;
+};
 function hideRetry() { retryEl.hidden = true; }
 function showRetry(text, btnLabel, fn) {
   frameSeq++;
   if (frameTimer) { clearTimeout(frameTimer); frameTimer = 0; }
+  visitorEl.hidden = true;
   frame.style.display = 'none';
   msgEl.style.display = 'none';
   retryTextEl.textContent = text;
@@ -9678,6 +9933,7 @@ function showRetry(text, btnLabel, fn) {
 function showMsg(t) {
   frameSeq++;
   if (frameTimer) { clearTimeout(frameTimer); frameTimer = 0; }
+  visitorEl.hidden = true;
   frame.style.display = 'none';
   retryEl.hidden = true;
   msgEl.style.display = 'block';
@@ -9738,8 +9994,10 @@ function doAuth(done) {
     return r.json().then(function (d) { return { status: r.status, d: d }; }, function () { return { status: r.status, d: null }; });
   }).then(function (res) {
     var d = res.d;
-    if (res.status === 200 && d && d.ok && d.u && d.s) {
-      finish({ ok: true, creds: d, exp: Number(d.exp || d.e || 0) });
+    if (res.status === 200 && d && d.ok && d.role === 'visitor') {
+      finish({ ok: true, role: 'visitor', status: String(d.status || 'chat'), paused: !!d.paused });
+    } else if (res.status === 200 && d && d.ok && d.u && d.s) {
+      finish({ ok: true, role: 'admin', creds: d, exp: Number(d.exp || d.e || 0) });
     } else if (res.status === 503) {
       finish({ ok: false, kind: 'unavailable' });
     } else if (res.status === 429) {
@@ -9799,7 +10057,7 @@ function refreshSession(done) {
   var my = ++authSeq;
   doAuth(function (res) {
     if (my !== authSeq) { if (done) done(false); return; }
-    if (res.ok) {
+    if (res.ok && res.role === 'admin' && res.creds) {
       creds = res.creds;
       credsExp = res.exp;
       scheduleSessionTimers();
@@ -9960,10 +10218,11 @@ function bootApp() {
   var got = getInitData();
   if (!got.data) {
     bootState = 'error';
+    setAdminChromeVisible(false);
     if (got.sdkFailed) {
       showRetry('身份组件加载失败，请检查网络后重试。', '重试', bootApp);
     } else {
-      showMsg('请在 Telegram 中打开本小程序：回到与机器人的聊天，点聊天列表或机器人资料页上的「打开」。');
+      showMsg('请在 Telegram 中打开本小程序：回到与机器人的私聊，点击输入框左下角的「管理台」按钮即可打开。');
     }
     return;
   }
@@ -9973,18 +10232,25 @@ function bootApp() {
     if (tg.expand) tg.expand();
   }
   bootState = 'booting';
-  showMsg('正在验证身份…');
+  showMsg('正在加载…');
   var my = ++authSeq;
   doAuth(function (res) {
     if (my !== authSeq) return;
-    if (res.ok) {
+    if (res.ok && res.role === 'visitor') {
+      creds = null;
+      credsExp = 0;
+      bootState = 'visitor';
+      showVisitor(res.status, res.paused);
+    } else if (res.ok && res.role === 'admin' && res.creds) {
       creds = res.creds;
       credsExp = res.exp;
       bootState = 'ready';
+      setAdminChromeVisible(true);
       scheduleSessionTimers();
       loadTab(curTab);
     } else {
       bootState = 'error';
+      setAdminChromeVisible(false);
       if (res.kind === 'unavailable') {
         showRetry('服务暂时不可用，身份验证没完成，请稍后重试。', '重试', bootApp);
       } else if (res.kind === 'rate') {
@@ -21356,7 +21622,7 @@ ${GEEK_THEME_SYNC_SCRIPT}
     <h2>🚀 开始使用</h2>
     <ol>
       <li><b class=\"k\">打开主菜单：</b>在机器人私聊里发送 <code>/start</code>，网页管理台、访客列表和这本引导都在这里。菜单只留最新一份：再发一次 /start，上一次的 /start 和旧菜单会被自动删掉，不会在聊天里堆积（若隔了超过 48 小时才回来，旧菜单已过 Telegram 的删除期限、删不掉，会留在那里，手动删一下即可）；留下的这条 /start 点一下就能再发，网页链接过期时靠它刷新最方便。</li>
-      <li><b class=\"k\">（可选）装上主小程序入口：</b>在 BotFather 里发送 <code>/mybots</code> → 选你的机器人 → Bot Settings → Main App，把地址填成 <code>https://<你的 Worker 域名>/app</code>（域名换成你自己 Worker 的）。填好之后，就能从聊天列表或机器人资料页点「打开」直接进入小程序：访客列表、管理台和这本引导是同一个小程序里的三个页签，点顶部页签切换。在小程序里切换页签时，如果当前页有还没保存的修改，会先弹确认，确认后才切换，不会悄悄丢掉。注意别把两种打开方式的有效期混为一谈：从主菜单打开的是 10 分钟有效的签名链接；小程序用的是独立会话（约 6 小时、到期前自动续期），万一提示失效，关掉小程序重新打开、或点小程序顶部的「重新进入」即可。</li>
+      <li><b class=\"k\">主小程序入口（自动隔离，无需配置 BotFather Main App）：</b>机器人会自动通过菜单按钮机制，<b>仅在主管理员私聊的输入框左下角</b>挂载常驻「管理台」按钮，一键打开三页合一主小程序（访客列表、管理台、新手引导三个页签随时切换，切换前如有未保存修改会先弹确认）。访客侧默认保持普通对话界面，不会看到「打开」小程序入口。如果你此前在 BotFather（<code>/mybots</code> → 选机器人 → Bot Settings → Main App）里配过全局主小程序，建议将其停用或移除以彻底消除访客聊天列表上的「打开」按钮；即使保留，访客误点进入后也只会看到友好的「返回聊天」状态提示卡，不会露出后台页签或报错。注意别把两种打开方式的有效期混为一谈：从主菜单打开的是 10 分钟有效的签名链接；小程序用的是独立会话（约 6 小时、到期前自动续期），万一提示失效，关掉小程序重新打开、或点提示条里的「重新进入」即可。</li>
       <li><b class=\"k\">先定验证方式：</b>进「网页管理台 → 基础配置」，选一种验证方式（推荐 Turnstile，访客点一下就通过），顺便把欢迎消息改成你想在访客验证成功时对他说的话（验证成功时发给他，就是「🎉 验证成功」那条）。</li>
       <li><b class=\"k\">把机器人发给访客：</b>访客打开私聊、完成验证之后给你发消息，你的群里就会自动多出一个以他名字命名的话题。</li>
       <li><b class=\"k\">在话题里直接回复：</b>不需要任何额外设置，在他的话题里打字、发图，就是发给他本人。</li>
@@ -29673,12 +29939,17 @@ export default {
   async fetch(request, env, ctx) {
     setTelegramApiBase(env.API_BASE);
 
+    const requestUrl = new URL(request.url);
+
     try {
       validateEnvironment(env);
       await ensureMigration(env);
 
       ctx.waitUntil(
-        ensureBotCommands(env)
+        Promise.all([
+          ensureBotCommands(env),
+          ensureBotMenuButtons(env, requestUrl.origin)
+        ])
       );
     } catch (error) {
       console.error(
@@ -29702,8 +29973,6 @@ export default {
     // env 并挂空 Map，本请求的全部处理（含 waitUntil
     // 续跑）共用这份 env，缓存随请求结束自然释放。
     env = { ...env, __userRowCache: new Map(), __linkEpochCache: new Map() };
-
-    const requestUrl = new URL(request.url);
 
     try {
       if (
