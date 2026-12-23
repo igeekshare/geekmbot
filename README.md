@@ -1,229 +1,364 @@
-> **📌 Fork 增强版说明（非原作者内容）**
-> 本 Fork 在原版 3.0.5 基础上增加：Cloudflare Turnstile 人机验证、消息反应（表情回应）双向同步、消息编辑原地同步 + 一行编辑提示。
-> 增强版文件为 `TGbot-D1创新版本3.0.5-增强版.js`；**部署请看 [部署教程-增强版.md](部署教程-增强版.md)（已按增强版重写，小白向）**，功能与部署差异见 [README-增强版.md](README-增强版.md)。原版文件保持不动，可自由选用；原版教程与增强版步骤有出入，请勿混用。
+<div align="center">
 
-## 🚀 Telegram 双向机器人 Cloudflare Worker
+# 🤖 geekmbot
 
-### 功能简介
+**基于 Cloudflare Workers & D1 的高可用 Telegram 双向私聊机器人**
 
-这是一个基于 Cloudflare Worker 和 D1 数据库的 Telegram 双向机器人代码。它将用户私聊消息转发到管理员群组的话题（Topic）中，并将管理员在话题中的回复中继回用户私聊。
+*零服务器成本 · 隐私优先不存正文 · 三页合一主小程序 · 一键自更新*
 
-[不会使用直接看教程](https://github.com/moistrr/TGbot-D1/blob/main/%E5%9F%BA%E4%BA%8ED1%E7%9A%84cloudflare%E5%88%9B%E5%BB%BA%E7%9A%84%E5%8F%8C%E5%90%91%E6%9C%BA%E5%99%A8%E4%BA%BA%E4%BF%9D%E5%A7%86%E7%BA%A7%E6%95%99%E7%A8%8B.pdf)
+<p>
+  <a href="https://workers.cloudflare.com/"><img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?style=flat-square&logo=cloudflareworkers&logoColor=white" alt="Cloudflare Workers" /></a>
+  <a href="https://developers.cloudflare.com/d1/"><img src="https://img.shields.io/badge/Database-Cloudflare%20D1-0051C3?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare D1" /></a>
+  <a href="https://core.telegram.org/bots/api"><img src="https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?style=flat-square&logo=telegram&logoColor=white" alt="Telegram Bot API" /></a>
+  <img src="https://img.shields.io/badge/Core-3.0.5%20%E5%A2%9E%E5%BC%BA%E7%89%88%20(v1.7.6)-6366F1?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Server-Zero%20Cost-10B981?style=flat-square" alt="Zero Server Cost" />
+</p>
 
-#### 核心特性与最新增强：
+<p>
+  <a href="#-核心亮点">核心亮点</a> •
+  <a href="#-界面预览">界面预览</a> •
+  <a href="#-架构一览">架构一览</a> •
+  <a href="#-快速部署">快速部署</a> •
+  <a href="#-功能全景">功能全景</a> •
+  <a href="#-命令速查">命令速查</a> •
+  <a href="#-仓库文件说明">仓库文件</a> •
+  <a href="#-鸣谢">鸣谢</a>
+</p>
 
-1.  **双向中继与话题模式：**
-      * 将每个用户私聊会话转发到一个管理员群组的**独立话题**中。
-      * 话题名称动态显示用户昵称和 ID，方便管理员区分。
-      * 管理员在话题中回复即可自动转发回用户。
-2.  **D1 数据库支持：**
-      * 使用 Cloudflare D1 (SQLite) 存储用户状态、话题 ID 和所有配置，确保高并发写入和数据持久化。
-3.  **完整的管理员配置菜单：**
-      * 管理员私聊机器人发送 `/start` 即可进入菜单驱动的配置界面。
-      * 注意是私聊BOT，不是在群组内发送/start，而且变量必须设置管理员的ID（双重防护），否则无法唤醒指令
-      * 支持在线编辑**验证问答**、**屏蔽阈值**等配置。
-4.  **增强的规则管理（最新重构）：**
-      * 彻底重构**自动回复规则**和**关键词屏蔽**的管理方式。
-      * 新增**列表显示**、**新增**和**删除**功能，所有操作均通过内联按钮完成，无需手动修改代码或配置。
-5.  **内容过滤与安全：**
-      * **人机验证：** 在用户首次使用前进行验证。
-      * **关键词屏蔽：** 可配置关键词黑名单，超过设定的**屏蔽阈值**（如 5 次）自动屏蔽用户。
-      * **内容类型过滤：** 粒度控制是否转发**纯文本**、**媒体（图片/视频/文件）**、**链接**、**任何转发消息**、**音频/语音**、**贴纸/GIF** 等内容类型。
-6.  **用户管理操作：**
-      * 在每个用户话题的顶部资料卡中，提供**一键屏蔽/解禁**和**一键置顶资料卡**的内联按钮。
-7.  **已编辑消息处理：**
-      * 用户在私聊中修改已发送的消息时，机器人会在对应的管理员话题中发送**消息修改通知**，并附带修改前后的内容对比。
-8.  **消息备份功能：**
-      * 备份群组功能：配置一个群组，用于接收所有用户消息的副本，不参与回复。
-9.  **协同多账号处理功能：**
-      * 可以授权群组内的其他成员进行回复，未被授权的用户无法回复消息，使用方法，到配置里面绑定需要授权的账号ID即可
------
+</div>
 
-## 部署方式（Cloudflare Dashboard 无指令）
+---
 
-本部署指南适用于通过 Cloudflare 网页界面操作，无需使用 Wrangler CLI 或本地开发环境。
+> **💡 推荐入口**
+> 本仓库默认推荐使用增强版核心代码 [`TGbot-D1创新版本3.0.5-增强版.js`](TGbot-D1创新版本3.0.5-增强版.js)。
+> 新手部署请直接阅读专为增强版编写的 [**📘 小白向增强版部署教程**](部署教程-增强版.md)，完整功能差异与变更细节可查阅 [**📄 README-增强版.md**](README-增强版.md)。
 
-### 步骤一：创建 D1 数据库
+---
 
-1.  登录 Cloudflare Dashboard。
+## ✨ 核心亮点
 
-2.  导航到 **Workers 和 Pages** -\> **D1**。
+<table>
+  <tr>
+    <td width="50%">
+      <h3>🆙 一键自更新与回滚</h3>
+      <p>无需打开电脑或手动改代码，在机器人菜单内点一下即可自动拉取最新版并部署；上线后自动自检，失败自动退回上一版本，也支持随时一键回滚。</p>
+    </td>
+    <td width="50%">
+      <h3>📱 三页合一主小程序</h3>
+      <p>支持通过 BotFather 配置 Main App，直接从 Telegram 聊天列表或机器人资料页打开；集成<b>访客列表、网页管理台、新手引导</b>三页，跟随深浅色主题且自动续期。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <h3>🛡️ 三档人机验证 + 通行证</h3>
+      <p>支持 <b>Cloudflare Turnstile</b>、<b>顺序点击（3×3 Emoji）</b>、<b>静态问答（防穷举锁定）</b> 三档验证；个别访客验证受阻时，可签发绑定本人的<b>一次性通行证</b>。</p>
+    </td>
+    <td width="50%">
+      <h3>🔁 聊天般自然的双向体验</h3>
+      <p>每位访客映射至管理群独立话题（Topic），支持整段/片段引用转发、消息编辑原地同步（附 <code>✍🏼已编辑</code> 标识）、双向表情反应与 <code>/delete</code> 连带删消息。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <h3>🔒 隐私优先 · 不存正文</h3>
+      <p>D1 数据库仅持久化同步所需的消息配对关系，<b>不落盘任何访客聊天正文与文件</b>；配对与去重记录默认 90 天自动清扫，并历经十轮安全审计加固。</p>
+    </td>
+    <td width="50%">
+      <h3>💸 免费跑 · 零服务器</h3>
+      <p>纯 Cloudflare Workers + D1 SQLite 架构，完全运行在 Cloudflare 免费额度之内；内置服务熔断、转发限流、成员看门狗与多协管员协同。</p>
+    </td>
+  </tr>
+</table>
 
-3.  点击 **创建数据库**，输入数据库名称（例如：`tg-bot-db`）。
+---
 
-4.  进入您创建的 D1 数据库，点击 **浏览数据**。
+## 🖼️ 界面预览
 
-5.  点击 **D1的控制台界面，有一个执行步骤，将下面三段执行语句复制到执行窗口，点击执行即可，会弹出响应时间即为部署成功**：
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/images/miniapp.png" alt="主小程序（三页合一）" width="100%" />
+      <br /><sub><b>主小程序（三页合一）</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/visitor-list.png" alt="访客列表" width="100%" />
+      <br /><sub><b>网页版访客列表</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/panel.png" alt="网页管理台" width="100%" />
+      <br /><sub><b>网页管理台</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/stats.png" alt="数据统计" width="100%" />
+      <br /><sub><b>数据统计总览</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/images/topic-chat.png" alt="话题内接待" width="100%" />
+      <br /><sub><b>话题内双向接待</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/topics.png" alt="话题列表" width="100%" />
+      <br /><sub><b>备注前缀话题列表</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/stats-level2.png" alt="统计二级名单页" width="100%" />
+      <br /><sub><b>统计下钻二级名单</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/main-menu.png" alt="机器人主菜单" width="100%" />
+      <br /><sub><b>管理员主菜单</b></sub>
+    </td>
+  </tr>
+</table>
 
-    | 表名 | 字段 (Schema) |
-    | :--- | :--- |
-    | `users` | `user_id` (TEXT, PRIMARY KEY), `topic_id` (TEXT), `user_state` (TEXT), `is_blocked` (INTEGER), `block_count` (INTEGER), `user_info_json` (TEXT) |
-    | `config` | `key` (TEXT, PRIMARY KEY), `value` (TEXT) |
-    | `messages` | `user_id` (TEXT), `message_id` (TEXT), `text` (TEXT), `date` (INTEGER), PRIMARY KEY (`user_id`, `message_id`) |
+<details>
+<summary><b>🔎 展开查看更多界面截图（Turnstile 人机验证 / 一次性通行证 / 服务熔断）</b></summary>
+<br />
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/verify-chat.png" alt="验证提示消息" width="100%" />
+      <br /><sub><b>私聊验证引导卡</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/verify-page.png" alt="Turnstile 验证页" width="100%" />
+      <br /><sub><b>Cloudflare Turnstile 验证页</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/pass-chat.png" alt="通行证消息" width="100%" />
+      <br /><sub><b>一次性通行证私聊下发</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/pass-page.png" alt="通行证确认页" width="100%" />
+      <br /><sub><b>通行证核验确认页</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/images/pause.png" alt="服务熔断" width="48%" />
+      <br /><sub><b>一键服务熔断与定时恢复</b></sub>
+    </td>
+  </tr>
+</table>
+</details>
 
--- ① users 表
+---
 
-CREATE TABLE IF NOT EXISTS users (
-    user_id TEXT PRIMARY KEY,
-    topic_id TEXT,
-    user_state TEXT,
-    is_blocked INTEGER,
-    block_count INTEGER,
-    user_info_json TEXT
-);
+## 🏗️ 架构一览
 
--- ② config 表
-
-CREATE TABLE IF NOT EXISTS config (
-    key TEXT PRIMARY KEY,
-    value TEXT
-);
-
--- ③ messages 表
-
-CREATE TABLE IF NOT EXISTS messages (
-    user_id TEXT,
-    message_id TEXT,
-    text TEXT,
-    date INTEGER,
-    PRIMARY KEY (user_id, message_id)
-);
-
-如果表格不太好理解，可以分别复制这三段表格的代码内容
-
-### 步骤二：创建 Worker 服务并部署代码
-
-1.  导航到 **Workers 和 Pages**。
-2.  点击 **创建应用程序** -\> **创建 Worker**。
-3.  输入服务名称（例如：`telegram-forwarder`）。
-4.  点击 **部署**。
-5.  部署完成后，点击 **编辑代码**。
-6.  清空默认代码，将提供的**完整**代码复制并粘贴到编辑器中。
-7.  点击 **部署 Worker**。
-
-### 步骤三：配置 D1 绑定
-
-1.  在 Worker 的代码编辑器界面，点击左侧导航栏的 **设置**。
-2.  选择 **函数** -\> **D1 数据库绑定**。
-3.  点击 **添加 D1 数据库**。
-      * 在 **变量名称** 中，**必须** 填写 `TG_BOT_DB`。
-      * 在 **D1 数据库** 中，选择您在步骤一中创建的数据库（例如：`tg-bot-db`）。
-4.  点击 **添加**。
-
-### 步骤四：配置环境变量
-
-1.  在 Worker 的设置页面，选择 **变量** -\> **环境变量**。
-2.  点击 **添加变量**，配置以下 **三个** 必填项：
-
-| 变量名称 | 值（示例） | 说明 |
-| :--- | :--- | :--- |
-| `BOT_TOKEN` | `123456:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPP` | 您的 Telegram Bot Token。 |
-| `ADMIN_IDS` | `12345678, 87654321` | 管理员的 Telegram 用户 ID，**多个 ID 用英文逗号分隔！注意注意注意是用户的ID，不是用户名也不是昵称**。 |
-| `ADMIN_GROUP_ID` | `-1001234567890` | 用于接收用户消息的**超级群组 ID**（注意：必须是超级群组，且已开启话题功能，普通群组和话题群组的ID不一样）。 |
-
-### 如果没有渠道可以获取ADMIN_GROUP_ID，可以用@nmbot这个机器人，拉到群组，通过指令/id进行查询
-
-3.  点击 **保存并部署**。
-
-
-### 步骤五：设置 Webhook
-
-这是最后一步，需要将您的 Worker URL 注册到 Telegram。您可以在浏览器中访问以下 URL 完成设置：
-
+```mermaid
+flowchart LR
+    U["👤 访客私聊"] <-->|"消息 / 编辑 / 反应 / 验证"| TG["✈️ Telegram Bot API"]
+    TG <-->|"POST /webhook<br/>(Secret Token 校验)"| W["⚡ Cloudflare Worker<br/>geekmbot"]
+    W <-->|"用户状态 / 话题映射 / 配置<br/>(不存消息正文)"| D1[("🗄️ Cloudflare D1<br/>SQLite")]
+    W <-->|"Turnstile 校验"| CF["🛡️ Cloudflare Turnstile"]
+    W <-->|"独立话题双向中继"| G["💬 管理员超级群 (Topics)"]
+    W <-->|"签名链接 / Main App (/app)"| M["📱 主小程序 & 网页管理台"]
 ```
-https://api.telegram.org/bot<您的BOT_TOKEN>/setWebhook?url=<您的Worker服务URL>
 
-示例https://api.telegram.org/bot112223333444:AAE5HI-vbxmidWhdbVVuvTO-5556666777/setWebhook?url=https://tgbot.xxxxxx.worker/
+---
+
+## 🚀 快速部署
+
+全程可通过 **Cloudflare Dashboard 网页界面** 完成，无需本地开发环境或服务器。详细图文步骤请查阅 [**📘 部署教程-增强版.md**](部署教程-增强版.md)。
+
+### 1. 准备工作
+- 在 [@BotFather](https://t.me/BotFather) 创建机器人并获取 `BOT_TOKEN`。
+- 创建一个 Telegram 群组，升级为**超级群组**并开启**话题（Topics）**功能，将机器人拉入群并授予管理员权限（需包含**管理话题**、**置顶消息**、**删除消息**等权限）。
+- 获取管理员用户 ID（数字 ID）与超级群组 ID（以 `-100` 开头）。
+
+### 2. 创建 D1 数据库与 Worker
+1. 登录 Cloudflare Dashboard，进入 **存储和数据库 → D1**，创建数据库（例如 `tg-bot-db`）。增强版具备**自动建表与自动迁移**能力。
+2. 进入 **Workers 和 Pages → 创建 Worker**，将 [`TGbot-D1创新版本3.0.5-增强版.js`](TGbot-D1创新版本3.0.5-增强版.js) 的完整代码粘贴并部署。
+3. 在 Worker 的 **设置 → 绑定** 中添加 D1 绑定，变量名称必须严格填写为 `TG_BOT_DB`。
+
+### 3. 配置环境变量
+
+| 变量名 | 必填 | 类型 | 说明 |
+| :--- | :---: | :---: | :--- |
+| `BOT_TOKEN` | ✅ | Secret | Telegram Bot Token |
+| `ADMIN_IDS` | ✅ | Text | 主管理员 Telegram 数字 ID，多个 ID 使用英文逗号分隔 |
+| `ADMIN_GROUP_ID` | ✅ | Text | 开启话题功能的超级群组 ID（必须以 `-100` 开头） |
+| `WEBHOOK_SECRET` | ✅ | Secret | 自定义高强度随机字符串，用于校验 Telegram Webhook 来源 |
+| `TURNSTILE_SITE_KEY` | ⬜ | Text | Cloudflare Turnstile 站点密钥（启用 Turnstile 验证时填写） |
+| `TURNSTILE_SECRET_KEY` | ⬜ | Secret | Cloudflare Turnstile 服务端密钥（启用 Turnstile 验证时填写） |
+| `LINK_SECRET` | ⬜ | Secret | 网页签名链接专用密钥（不填则默认复用 `WEBHOOK_SECRET`） |
+| `PUBLIC_URL` | ⬜ | Text | 自定义访问域名，用于覆盖自动推导的 Worker 地址 |
+| `CF_ACCOUNT_ID` | ⬜ | Text | 启用**一键自更新**时填写：Cloudflare 账号 ID |
+| `CF_WORKER_ID` | ⬜ | Text | 启用**一键自更新**时填写：当前 Worker 名称/ID |
+| `CF_API_TOKEN` | ⬜ | Secret | 启用**一键自更新**时填写：具备「编辑 Cloudflare Workers」权限的 API Token |
+
+### 4. 注册 Webhook（关键步骤）
+
+> ⚠️ **注意**：增强版 Webhook 路径固定为 `/webhook`，且必须携带 `secret_token` 与完整的 `allowed_updates`，否则编辑同步、表情反应、拉黑提醒或成员看门狗将无法生效。
+
+在浏览器地址栏访问以下链接（替换尖括号内容）：
+
+```text
+https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<你的Worker域名>/webhook&secret_token=<WEBHOOK_SECRET>&allowed_updates=["message","edited_message","callback_query","message_reaction","my_chat_member","chat_member"]
 ```
-如果返回 `{"ok":true,"result":true,"description":"Webhook was set"}`，则表示部署成功。
 
-**现在，管理员私聊 Bot 发送 `/start` 即可进入配置菜单。**
+看到返回 `{"ok":true,"result":true,"description":"Webhook was set"}` 即表示成功。此时由主管理员**私聊机器人**发送 `/start` 即可唤出主菜单。
 
-### 常见报错解答：
+### 5. 配置主小程序入口（推荐）
 
- * [说明1] 抱歉，无法连接客服（创建话题失败）。请稍后再试。这个问题只有三个可能，第一个机器人提权失败，第二个群组ID获取不对，第三个群组不是超级群组。提权失败看我发的教程重新提权就行了，ID获取可以用nmbot拉到群里发送/id获取，超级群组，如果nmbot发送的群组ID不是-100开头的，删除重建！ 
- * [说明2] 私聊BOT/start没有反应，变量的BOT的token错了，重新获取
- * [说明3] 回复对方消息没反应，变量的管理员ID绑定的不对，没有识别到你
- * [说明4] 点击配置菜单出现ERROR报错，D1数据库未绑定或者绑定的名称大小写不对
- * [说明5] 点击配置菜单没有反应，说明D1数据库错了
+在 [@BotFather](https://t.me/BotFather) 中依次进入：
+`/mybots` → 选择你的机器人 → `Bot Settings` → `Main App` → 填入 `https://<你的Worker域名>/app`。
 
-## 版本更新内容：
-### 创新版2.6.2：
-* 优化回复内容，当第一次验证的时候cloudflare创建数据库有1s的响应时间，如果在这1S内多次发送消息，会多次创建话题。
-* 所以选择了一个折中的方法，当用户第一次聊天的时候，会在他第二条消息的时候插入一个自动回复
-* 正在创建数据库中，请等待3秒钟后发送第二条消息，后续消息无需等待~
-* 相当于一个红绿灯的作用，因为并发问题cloudflare不能像vps那样创建非常的快，所以只能用这种方法了
-### 创新版2.6.1：
-* 1、修复BUG，管理员发送特殊类文件会发送失败的问题
-* 2、黑名单和静音用户汇总，屏蔽用户都在一个分组可以同步操作，再也不会忘了谁被屏蔽了！
-* 3、修复各窗口之间按钮状态不同步的问题
-* 4、按类型屏蔽功能的细化和美化内容
-### 创新版2.6：
-* 1、新增信息名片卡可以直接跳转对方名片，可以直接看到对方的信息
-* 2、优化信息名片卡的内容，重复信息删除，仅保留最重要的信息
-* 3、用户资料卡信息汇总，当用户很多的时候，不需要再翻话题列表了
-* 4、用户资料卡一键直达聊天窗口，提升寻找效率
-* 5、增加对方消息静音，可以精确到每一个对应话题的消息静音，不能屏蔽又不想看他消息的绝佳功能
-### 创新版3.0.0：
-* 1、新增Webhook安全密钥验证，防止他人伪造Telegram请求调用机器人接口，提高机器人整体安全性。
-* 2、新增Update消息去重机制，防止Telegram重复推送消息时造成重复转发、重复回复及重复累计违规次数。
-* 3、修复图片、视频及文件Caption说明文字无法触发关键词过滤的问题，防止用户通过媒体说明绕过屏蔽规则。
-* 4、修复用户先发送正常消息、再编辑成广告或屏蔽关键词时可以绕过过滤规则的问题。
-* 5、编辑后的消息会重新检查用户状态、关键词、链接及消息类型，不符合规则的内容将不会转发给管理员。
-* 6、兼容Telegram新版forward_origin转发来源字段，恢复用户、群组、超级群及频道转发消息的分类过滤功能。
-* 7、优化新用户验证流程，新用户未发送/start而直接发送消息时，会先显示欢迎消息和验证问题，不再把第一条消息错误识别为验证答案。
-* 8、修复同一个回调按钮被重复响应的问题，避免删除规则后菜单无法刷新或出现Callback Query失效错误。
-* 9、自动回复规则和屏蔽关键词列表新增分页功能，每页最多显示20条，防止规则过多导致菜单无法打开。
-* 10、优化Telegram API请求功能，新增请求超时、网络错误重试、服务器错误重试及429限流等待机制。
-* 11、修复消息已经成功转发，但数据库保存失败时重复创建话题和重复转发消息的问题。
-* 12、只有在确认用户话题已关闭、删除或失效时才会重新创建话题，普通网络错误不再触发话题重建。
-* 13、新增用户话题创建锁，减少用户连续发送多条消息时重复创建多个话题的问题。
-* 14、优化D1数据库用户创建方式，解决并发请求可能产生用户主键冲突的问题。
-* 15、关键词违规次数改为数据库原子累计，解决用户同时发送多条消息时违规次数统计不准确的问题。
-* 16、新增屏蔽阈值严格校验，只允许设置1～100之间的整数，防止负数、异常字符或错误配置导致用户被误封。
-* 17、新增正则表达式安全检查，限制表达式及待检测文本长度，降低恶意或错误正则导致Worker运行超时的风险。
-* 18、管理员新增自动回复或屏蔽关键词时，会立即检查正则表达式是否合法，无效规则将不会保存。
-* 19、管理员回复用户消息改用copyMessage方式转发，可保留粗体、斜体、代码、链接、媒体及更多Telegram消息格式。
-* 20、修复用户消息与管理员消息ID相同时可能覆盖消息记录的问题，数据库记录新增消息方向标识。
-* 21、新增管理员编辑回复通知功能，管理员修改已经发送的回复后，机器人会将原内容和修改后的内容通知用户。
-* 22、新增管理员配置输入状态有效期，超过10分钟后自动失效，防止管理员之后发送的普通消息被误保存为配置。
-* 23、新增/cancel命令，管理员在编辑配置或添加规则时可以随时取消当前操作。
-* 24、新增配置内容长度限制，防止欢迎消息、验证问题、自动回复及关键词规则超过Telegram允许的长度。
-* 25、自动回复规则ID改用随机UUID生成，降低快速添加规则时发生ID重复的可能性。
-* 26、优化管理员菜单刷新逻辑，修复“消息内容未修改”时重复发送新菜单的问题。
-* 27、新增用户资料变化自动更新功能，用户修改姓名或用户名后，资料卡及话题名称会自动同步。
-* 28、已有用户话题但资料卡丢失时，机器人会自动补建资料卡，不会重新创建重复话题。
-* 29、新增历史数据自动清理功能，默认清理超过90天的消息记录和Update去重记录，避免D1数据库持续膨胀。
-* 30、新增Worker运行状态检测页面，浏览器访问Worker地址时会返回Telegram Bot Worker is running.，方便检查部署状态。
-* 31、新增环境变量完整性检查，BOT_TOKEN、WEBHOOK_SECRET、ADMIN_IDS、ADMIN_GROUP_ID或TG_BOT_DB缺失时会直接显示对应错误。
-* 32、优化D1数据库自动迁移功能，支持自动创建数据表、索引及兼容旧版本缺失字段。
-* 33、数据库迁移在每个Worker实例中只执行一次，降低每次收到消息时重复初始化数据库造成的性能消耗。
-* 34、优化异步任务异常捕获，消息处理失败时会在Worker日志中输出详细错误，方便快速定位故障。
-* 35、增加非法JSON请求、非POST请求及未授权Webhook请求处理，提高Worker接口的安全性和稳定性。
-### 创新版3.0.1：
-* 1、修复资料卡不显示的BUG。
-* 2、增加手动指令封禁的功能，/ban 封禁，/unban 解禁
-### 创新版3.0.2：
-* 1、修复创建自动回复规则时，触发的正则长度过长导致内联按钮失效的故障。
-### 创新版3.0.3：
-* 1、修复部分用户话题创建成功后，用户资料卡不显示的BUG。
-* 2、增加资料卡创建失败自动重试和后续消息自动补建功能。
-* 3、增加 `/card` 指令，可以在当前用户话题中手动重新创建资料卡。
-* 4、增加 `/card 用户ID` 指令，支持在话题映射丢失时重新绑定用户并创建资料卡。
-* 5、修复同一个话题可能错误绑定多个用户的问题。
-* 6、优化资料卡重建流程，避免重建失败导致原资料卡记录丢失。
-### 创新版3.0.4：
-* 1、修复部分用户因Telegram隐私设置限制，导致用户资料卡无法创建的问题。
-* 2、修复执行 `/card` 指令时提示 `BUTTON_USER_PRIVACY_RESTRICTED` 的问题。
-* 3、优化资料卡“查看资料”按钮，仅在用户拥有有效公开用户名时显示。
-* 4、移除资料卡按钮中的 `tg://user?id=` 隐私受限链接，避免Telegram拒绝发送整张资料卡。
-* 5、没有公开用户名的用户仍会正常显示资料卡、用户ID及全部管理按钮，不再影响封禁、解禁和静音等操作。
-### 创新版3.0.5：
-* 1、修复用户资料没有变化时，点击“刷新资料卡”错误提示刷新失败的问题。
-* 2、优化资料卡刷新结果判断，Telegram返回 `message is not modified` 时不再作为异常处理。
-* 3、资料卡已经是最新状态时，将提示“资料卡已是最新，无需刷新”。
-* 4、保留其他真实刷新错误的提示和日志记录，避免隐藏权限、网络或Telegram API故障。
-## 📖 部署教程
+配置完成后，即可直接从 Telegram 聊天列表或机器人资料页点击「打开」进入三页合一主小程序。
 
-👉 [点击查看创新版 3.0.0 详细部署教程](https://github.com/moistrr/TGbot-D1/blob/main/3.0.0%E5%88%9B%E6%96%B0%E7%89%88%E9%83%A8%E7%BD%B2%E6%95%99%E7%A8%8B.md)
+---
 
+## ⚙️ 功能全景
+
+<details open>
+<summary><b>🛡️ 验证体系与一次性通行证</b></summary>
+
+- **三种验证方式自由切换**：
+  - **Cloudflare Turnstile**：HMAC 签名验证页、绑定访客 Telegram 身份与 `hostname` 严格校验、链接有效期可调。
+  - **顺序点击验证**：3×3 Emoji 按钮盘，无需跳转网页与 Turnstile 密钥，每步洗牌防脚本。
+  - **静态问答验证**：支持自定义问答与防穷举锁定（连错阈值与锁定时长均可调）。
+- **一次性通行证**：主管理员可在访客列表直接向待验证访客签发绑定本人的临时通行证，用后即焚。
+- **验证调试与清理**：支持 `/testverify` 无痕自测与 `/reverify` 重置验证；验证流程产生的临时消息与 `/start` 命令自动清理，保持对话清爽。
+
+</details>
+
+<details>
+<summary><b>🔁 消息转发、编辑与表情同步</b></summary>
+
+- **整段与片段引用保留**：双向转发自动换算消息配对关系，保留回复引用及框选的局部文字引用。
+- **消息编辑原地同步**：双方修改文字、媒体说明或替换媒体时原地更新对侧副本，并自动附上不可伪造的 `✍🏼已编辑` 内联标记；原地编辑失败时智能回退，绝不丢消息。
+- **表情反应双向同步**：支持普通 Emoji 贴/取消反应同步，兼容匿名管理员与付费星标反应。
+- **特殊消息占位卡与连带删除**：投票、位置、名片、受保护内容等无法直接复制的消息自动生成摘要占位卡；在话题中回复消息发送 `/delete` 可连带删除访客私聊原消息。
+
+</details>
+
+<details>
+<summary><b>👥 访客管理、备注、信任与群安全</b></summary>
+
+- **管理员私有备注**：使用 `/note` 或在网页列表编辑访客备注，自动同步至话题资料卡与话题标题前缀（如 `备注｜昵称 (ID)`），支持按备注搜索。
+- **信任例外开关**：开启「🤝 信任」即可为指定访客豁免验证、转发限流、类型过滤、关键词拦截与超时清理。
+- **拉黑联动与重验**：支持话题命令、资料卡、网页列表与关键词自动触发五路统一拉黑；访客主动拉黑机器人时即时提醒并自动重置验证状态。
+- **超时自动清理**：支持温和版（超期改回待验证，保留档案与话题）与彻底删档版双策略叠加。
+- **管理群成员看门狗**：非授权账号进入管理群或机器人掉权时立即私聊告警全体主管理员，支持配置白名单豁免与成员数基线对账。
+
+</details>
+
+<details>
+<summary><b>⏸️ 服务熔断、抗刷屏与高可靠投递</b></summary>
+
+- **一键服务熔断**：遭遇刷屏或临时离线时，通过 `/pause [分钟]`、主菜单或网页管理台暂停接待；熔断期间自动删除访客新消息、拒收编辑/反应并下发提示卡，恢复后原地翻牌为「✅ 服务已恢复」。
+- **至少送达一次（At-Least-Once）**：Webhook 处理完成后才回执，集成两阶段更新去重、429 限流智能分流与死信私聊告警。
+- **多层防护**：支持转发令牌桶限流、8 类内容类型粒度过滤、正则安全检查、自动回复规则与关键词黑名单。
+
+</details>
+
+<details>
+<summary><b>📱 主小程序、网页管理台与安全审计</b></summary>
+
+- **全量网页化配置**：告别繁琐的聊天按钮翻页，基础配置、参数开关、14+ 项文案模板、话题名样式、协管员与豁免名单均在管理台一站式完成。
+- **访客列表与数据统计**：服务端游标/页码分页、六视图横滑切换（全部 / 已验证 / 待验证 / 已拉黑 / 被拉黑 / 数据统计）、九项统计数字点击下钻二级名单、浮动搜索胶囊与位置记忆。
+- **内置新手引导**：11 章节小白向使用指南内置于机器人网页与主小程序，随时查阅。
+- **安全与审计中心**：支持按页面一键吊销已发出的签名链接、敏感操作一次性凭据防重放、90 天管理操作审计日志（支持按管理员/动作/目标筛选）。
+
+</details>
+
+---
+
+## ⌨️ 命令速查
+
+命令菜单已按身份自动隔离注册：访客仅可见 `/start`，管理员命令仅在对应场景生效。
+
+### 管理员私聊命令
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `/start` | 唤出主管理员菜单（自动清理旧菜单保持整洁） |
+| `/panel` | 临时直达网页管理台（即使隐藏了主菜单按钮也可用） |
+| `/testverify` | 生成测试用 Turnstile 验证链接（不写入访客数据） |
+| `/version` | 查看当前版本、检查更新或触发一键自更新/回滚 |
+| `/pause [分钟]` | 开启服务熔断（默认 60 分钟，上限 10080 分钟） |
+| `/resume` | 立即解除服务熔断并翻牌通知访客 |
+
+### 管理群话题命令
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `/note <内容>` | 为当前话题访客添加或修改管理员备注（不带内容则查看） |
+| `/notedelete` | 删除当前访客备注 |
+| `/ban` / `/unban` | 拉黑或解除拉黑当前访客 |
+| `/reverify` | 重置当前访客为待验证状态（连带撤销信任） |
+| `/card [用户ID]` | 重新生成当前话题资料卡，或重新绑定指定用户 ID |
+| `/delete` | 回复某条消息发送，连带删除话题副本与访客私聊消息 |
+| `/clear` | 整段清空当前会话的双向聊天记录（保留话题与档案，仅主管理员） |
+| `/terminate [ID]` | 彻底清除访客（连同话题、私聊副本、档案与未用通行证，仅主管理员） |
+| `/pause` / `/resume` | 在任意话题内快捷开启或解除服务熔断 |
+
+---
+
+## 📂 仓库文件说明
+
+| 文件 | 用途 | 推荐度 |
+| :--- | :--- | :---: |
+| [`TGbot-D1创新版本3.0.5-增强版.js`](TGbot-D1创新版本3.0.5-增强版.js) | **主力增强版 Worker 核心代码（v1.7.6）**，包含全部新特性与十轮安全审计加固 | ⭐ 推荐 |
+| [`部署教程-增强版.md`](部署教程-增强版.md) | 专为增强版编写的小白向完整部署指南 | ⭐ 必读 |
+| [`README-增强版.md`](README-增强版.md) | 增强版完整更新日志与各版本详细功能说明 | 📘 参考 |
+| [`TGbot-D1创新版本3.0.5.js`](TGbot-D1创新版本3.0.5.js) | 上游原版 3.0.5 创新版本代码（未改动保留） | 历史归档 |
+| [`TGbot-D1创新版本2.6.2.js`](TGbot-D1创新版本2.6.2.js) | 上游 2.6.2 创新版本代码 | 历史归档 |
+| [`worker-D1稳定版本.js`](worker-D1稳定版本.js) | 上游早期 D1 稳定版本代码 | 历史归档 |
+| [`3.0.0创新版部署教程.md`](3.0.0创新版部署教程.md) | 上游原版 3.0.0 部署教程（**勿与增强版混用**） | 历史归档 |
+| [`基于D1的cloudflare创建的双向机器人保姆级教程.pdf`](基于D1的cloudflare创建的双向机器人保姆级教程.pdf) | 上游原版图文 PDF 教程（**勿与增强版混用**） | 历史归档 |
+
+---
+
+## ❓ 常见问题
+
+<details>
+<summary><b>1. 提示「创建话题失败」怎么办？</b></summary>
+
+请按顺序排查以下三项：
+1. 确认目标群组是已开启**话题（Topics）**的超级群组，其 `ADMIN_GROUP_ID` 必须以 `-100` 开头。
+2. 确认已将机器人设为群组管理员，并授予**管理话题、删除消息、置顶消息**等权限。
+3. 确认环境变量 `ADMIN_GROUP_ID` 填写无误，前后没有多余空格。
+
+</details>
+
+<details>
+<summary><b>2. 为什么消息编辑同步、表情反应或拉黑提醒没有生效？</b></summary>
+
+通常是注册 Webhook 时漏传了 `allowed_updates` 参数，或 Webhook 路径没有以 `/webhook` 结尾。请严格按照上文「注册 Webhook」中的完整链接重新执行一次 `setWebhook`。
+
+</details>
+
+<details>
+<summary><b>3. 为什么管理员私聊发送 <code>/start</code> 没有反应？</b></summary>
+
+- 请确认是在**私聊机器人**（而非群组中）发送 `/start`。
+- 检查 `BOT_TOKEN`、`ADMIN_IDS`（必须为纯数字用户 ID，非 `@username`）与 `WEBHOOK_SECRET` 是否配置正确。
+- 检查 Worker 是否已正确绑定名称为 `TG_BOT_DB` 的 D1 数据库。
+
+</details>
+
+<details>
+<summary><b>4. 在话题群里关闭话题等于拉黑访客吗？</b></summary>
+
+不等于。如果访客未被拉黑，再次发消息时机器人会自动重新打开话题继续投递。如需禁止对方发消息，请使用 `/ban`、资料卡按钮或访客列表中的拉黑开关。
+
+</details>
+
+---
+
+## 🙏 鸣谢
+
+本项目基于以下优秀开源项目构建与整理，特此向原作者与维护者致以诚挚感谢：
+
+- **[realadmin/TGbot-D1](https://github.com/realadmin/TGbot-D1)** — 提供了功能完备的 3.0.5 增强版核心代码、Turnstile 人机验证、三页合一主小程序、一键自更新、十轮安全审计加固及详尽文档。
+- **[moistrr/TGbot-D1](https://github.com/moistrr/TGbot-D1)** — 原创打造了基于 Cloudflare Workers + D1 的 Telegram 话题双向机器人架构与系列创新版本，奠定了整个项目的坚实基础。
+
+<div align="center">
+  <sub>如果觉得本项目对你有帮助，欢迎点亮右上角的 ⭐ Star，也请一并支持上述上游原项目！</sub>
+</div>
