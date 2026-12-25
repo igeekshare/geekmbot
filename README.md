@@ -15,6 +15,7 @@
   <a href="https://developers.cloudflare.com/d1/"><img src="https://img.shields.io/badge/Database-Cloudflare%20D1-0051C3?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare D1" /></a>
   <a href="https://core.telegram.org/bots/api"><img src="https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?style=flat-square&logo=telegram&logoColor=white" alt="Telegram Bot API" /></a>
   <img src="https://img.shields.io/badge/Version-v1.8.1-D43B34?style=flat-square" alt="Version" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Server-Zero%20Cost-10B981?style=flat-square" alt="Zero Server Cost" />
 </p>
 
@@ -26,7 +27,8 @@
   <a href="#-功能全景">功能全景</a> •
   <a href="#-命令速查">命令速查</a> •
   <a href="#-常见问题">常见问题</a> •
-  <a href="#-鸣谢">鸣谢</a>
+  <a href="#-鸣谢">鸣谢</a> •
+  <a href="#-开源许可">开源许可</a>
 </p>
 
 </div>
@@ -352,6 +354,14 @@ curl -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/setWebhook" \
 - **[realadmin/TGbot-D1](https://github.com/realadmin/TGbot-D1)** — 提供了 3.0.5 增强版核心代码、Turnstile 验证、三页合一主小程序、一键自更新与多轮安全审计加固。
 - **[moistrr/TGbot-D1](https://github.com/moistrr/TGbot-D1)** — 原创打造了基于 Cloudflare Workers + D1 的 Telegram 话题双向机器人架构。
 - **[jikssha/telegram_private_chatbot](https://github.com/jikssha/telegram_private_chatbot)** — 提供了验证期消息暂存自动补发、媒体组相册聚合转发、工单软结单、本地随机选择题验证与失效话题清理等功能设计灵感。
+
+---
+
+## 📄 开源许可
+
+本项目基于 [MIT License](LICENSE) 开源，版权归 **GEEKSHARE** 所有。在保留原始版权声明与许可声明的前提下，你可以自由使用、复制、修改、合并、发布与分发本项目代码。
+
+> 注：本项目基于上述鸣谢列出的上游项目衍生构建，上游相关代码与设计的归属及许可说明以其各自仓库原始声明为准。
 
 <div align="center">
   <sub>如果觉得本项目对你有帮助，欢迎点亮 ⭐ Star，也请一并支持上述上游项目！</sub>
