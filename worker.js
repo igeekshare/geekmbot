@@ -270,6 +270,7 @@ const USER_UPDATE_FIELDS = new Set([
   'search_name',
   'search_username',
   'admin_note',
+  'first_msg_preview',
   'verify_prompt_msg_id',
   'receipt_msg_id',
   'is_trusted',
@@ -842,6 +843,65 @@ function getMessageText(message) {
   ).slice(0, LIMITS.filter_text);
 }
 
+const FIRST_MSG_PREVIEW_MAX = 240;
+
+function formatFirstMessagePreview(message) {
+  if (!message || typeof message !== 'object') {
+    return '';
+  }
+
+  const tags = [];
+  const fwd = getForwardType(message);
+
+  if (fwd === 'channel') tags.push('转发自频道');
+  else if (fwd === 'group') tags.push('转发自群组');
+  else if (fwd === 'user') tags.push('转发消息');
+
+  if (message.photo) tags.push('图片');
+  else if (message.video) tags.push('视频');
+  else if (message.video_note) tags.push('视频消息');
+  else if (message.animation) tags.push('动图');
+  else if (message.sticker) {
+    const emoji = String(message.sticker?.emoji || '').trim();
+    tags.push(emoji ? `贴纸 ${emoji}` : '贴纸');
+  } else if (message.voice) tags.push('语音');
+  else if (message.audio) tags.push('音频');
+  else if (message.document) {
+    const fname = String(message.document?.file_name || '').trim();
+    tags.push(fname ? `文件: ${fname}` : '文件');
+  } else if (message.contact) tags.push('名片');
+  else if (message.location || message.venue) tags.push('位置');
+  else if (message.poll) tags.push('投票');
+  else if (message.dice) {
+    const emoji = String(message.dice?.emoji || '').trim();
+    tags.push(emoji ? `表情 ${emoji}` : '互动表情');
+  }
+
+  const rawText = String(message.text || message.caption || '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+
+  const prefix = tags.length ? `[${tags.join(' · ')}]` : '';
+  let combined = '';
+
+  if (prefix && rawText) {
+    combined = `${prefix} ${rawText}`;
+  } else if (rawText) {
+    combined = rawText;
+  } else if (prefix) {
+    combined = prefix;
+  } else {
+    return '';
+  }
+
+  const chars = Array.from(combined);
+  if (chars.length > FIRST_MSG_PREVIEW_MAX) {
+    return chars.slice(0, FIRST_MSG_PREVIEW_MAX).join('') + '…';
+  }
+
+  return combined;
+}
+
 function getMessageStorageKey(direction, messageId) {
   return `${direction}:${messageId}`;
 }
@@ -1197,6 +1257,7 @@ async function dbMigrate(env) {
       info_card_message_id TEXT,
       user_info_json TEXT,
       admin_note TEXT NOT NULL DEFAULT '',
+      first_msg_preview TEXT NOT NULL DEFAULT '',
       topic_creating INTEGER NOT NULL DEFAULT 0,
       topic_lock_at INTEGER,
       created_at INTEGER,
@@ -1276,6 +1337,12 @@ async function dbMigrate(env) {
   await ensureUserColumn(
     env,
     'admin_note',
+    "TEXT NOT NULL DEFAULT ''"
+  );
+
+  await ensureUserColumn(
+    env,
+    'first_msg_preview',
     "TEXT NOT NULL DEFAULT ''"
   );
 
@@ -2399,6 +2466,7 @@ function normalizeUser(user) {
       Number(user.relay_exempt) === 1,
     topic_creating:
       Number(user.topic_creating) === 1,
+    first_msg_preview: String(user.first_msg_preview || ''),
     user_info: user.user_info_json
       ? safeJsonParse(user.user_info_json, null)
       : null
@@ -7742,6 +7810,45 @@ async function clearPendingVisitorMessages(env, userId) {
   await dbConfigDelete(`pendingmsg:${String(userId)}`, env);
 }
 
+// 待验证访客首条消息摘要捕获：仅在尚未记录时原子写入一次，
+// 跳过 /start，用于管理员在访客列表待验证卡片预览对方来意；
+// 验证通过后在 cleanupAfterVerified 中一并清空。
+async function captureFirstPendingMessageIfMissing(user, message, env) {
+  if (!user || user.first_msg_preview) {
+    return;
+  }
+
+  const cmd = String(message?.text || '').trim();
+  if (/^\/start(?:@\S+)?(?:\s|$)/i.test(cmd)) {
+    return;
+  }
+
+  const preview = formatFirstMessagePreview(message);
+  if (!preview) {
+    return;
+  }
+
+  const uid = String(user.user_id);
+
+  try {
+    const res = await env.TG_BOT_DB.prepare(
+      'UPDATE users SET first_msg_preview = ? ' +
+      "WHERE user_id = ? AND (first_msg_preview IS NULL OR first_msg_preview = '')"
+    ).bind(preview, uid).run();
+
+    invalidateUserRow(env, uid);
+
+    if (Number(res?.meta?.changes || 0) > 0) {
+      user.first_msg_preview = preview;
+    }
+  } catch (error) {
+    logEvent('warn', 'first_msg_preview_save_failed', {
+      userId: uid,
+      error: String(error?.message || error)
+    });
+  }
+}
+
 async function replayPendingMessages(env, userId, fromUser = null) {
   const uid = String(userId);
   const key = `pendingmsg:${uid}`;
@@ -9028,6 +9135,13 @@ async function cleanupAfterVerified(env, userId) {
   await dbConfigDelete(`seq:${userId}`, env);
 
   await dbConfigDelete(`choice:${userId}`, env);
+
+  await dbUserUpdate(
+    userId,
+    { first_msg_preview: '' },
+    env,
+    { touchActivity: false }
+  );
 }
 
 // 过期通行证清扫：访客下次互动时顺手删掉过期通行证消息并清记录。
@@ -12206,6 +12320,12 @@ async function handlePrivateMessage(
     user.user_state === USER_STATE.NEW
   ) {
     if (!isAdmin && commandText !== '/start') {
+      await captureFirstPendingMessageIfMissing(
+        user,
+        message,
+        env
+      );
+
       const newMode = await getEffectiveVerifyMode(env);
       if (
         newMode === 'turnstile' ||
@@ -12228,6 +12348,14 @@ async function handlePrivateMessage(
     user.user_state ===
     USER_STATE.PENDING
   ) {
+    if (!isAdmin) {
+      await captureFirstPendingMessageIfMissing(
+        user,
+        message,
+        env
+      );
+    }
+
     const mode =
       await getEffectiveVerifyMode(env);
 
@@ -21005,7 +21133,7 @@ async function handleUserListApi(request, env) {
     'SELECT user_id, user_state, is_blocked, is_closed, ' +
       'is_trusted, relay_exempt, topic_id, ' +
       'created_at, updated_at, ' +
-      'user_info_json, admin_note FROM users ' +
+      'user_info_json, admin_note, first_msg_preview FROM users ' +
       (where.length
         ? 'WHERE ' + where.join(' AND ') + ' '
         : '') +
@@ -21108,6 +21236,12 @@ async function handleUserListApi(request, env) {
       created_at: user.created_at || 0,
       updated_at: user.updated_at || 0,
       note: user.admin_note || '',
+      firstMsg:
+        !user.is_blocked &&
+        user.user_state === USER_STATE.PENDING &&
+        user.first_msg_preview
+          ? String(user.first_msg_preview)
+          : '',
       passExp:
         passExpById.get(String(user.user_id)) || 0,
       botblocked: botBlockedIds.has(String(user.user_id)),
@@ -21744,7 +21878,7 @@ ${GEEK_THEME_SYNC_SCRIPT}
       <li><b class=\"k\">两个标签页：</b>「访客列表」和「数据统计」，默认打开列表页，点顶部标签切换。</li>
       <li><b class=\"k\">找人：</b>页面右下角有一组浮动按钮：点放大镜会展开搜索框，可以按名字、用户名、数字 ID、甚至你写的备注来搜，搜索词生效时收起的按钮上会亮蓝点提醒；列表往下翻一段后，组里还会出现一个回顶按钮。这组按钮可以长按拖动摆放：按住任意一颗拖动、松手吸附到屏幕左侧或右侧，觉得挡住列表就把它挪开；展开搜索时它回到输入法上方（靠左时搜索框改为向右展开），收起回到放它的位置，拖回右下角原位会恢复自动避让分页条；关掉页面再打开则回到原位。页眉下方的「全部 / 已验证 / 待验证 / 已拉黑 / 被拉黑」是快速筛选（「被拉黑」列的是拉黑了机器人的人）；筛选下方的一行按钮管排序——左半选按最后活跃还是首次来访（第一次与机器人互动的时间）排，右半选倒序还是正序。在列表上左右滑动，也能在五个筛选和「数据统计」之间切换。翻页除了点上一页 / 下一页，分页条上的页码下拉可以直接跳到任意一页。</li>
       <li><b class=\"k\">位置会记住：</b>每个筛选与搜索组合下翻到的页码和滚动位置都会被记住，切去别处再切回来，会自动回到离开时的位置（内容是重新拉取的新数据）；手动更换排序会清掉全部位置记忆，各视图都从第一页重新开始。</li>
-      <li><b class=\"k\">对某个人操作：</b>每行的按钮按对方当前的状态显示，用不上的就不出现。「备注」和「删除」一直都在：「备注」写一句只有管理员看得到的话，会同步显示到他的资料卡上；「删除」里“仅删除记录”只删机器人这边的档案，话题和聊天记录都不动，“连话题、私聊一起清空”会连群里的话题、和访客与机器人私聊里的聊天副本一起清掉，私聊里的欢迎消息、验证卡与熔断回复卡也一并删掉，私聊里 48 小时前的消息删不掉，清完会报告条数。有话题时还有「话题」，一键跳到话题群里和他的对话。「重置验证」（让他重新验证）只在对方已验证时出现：还没验证的人点它没有意义，还可能误伤他没用掉的通行证，所以不显示。「🎫 通行证」只在对方还没通过验证、没有被你拉黑、也没有拉黑机器人时出现：给他发一张一次性通行证，他点开确认即可通过。发完通行证后，他那一行会出现「🎫 已发证 · 剩 N 分钟」徽标，按钮变成「🎫 重新发放」，他用证通过后徽标自动消失。「🤝 信任」只有一个信任开关：免验证、免转发限流、免类型过滤、免超时清理，见「验证」一节；关键词自动拉黑对他同样无效。对方已被你拉黑时要先除黑才能设信任，所以拉黑中又还没设信任的人不显示这颗按钮；已经设了信任的人，仍可点「↩️ 取消信任」收回。「🔒 结单 / 🔓 重开」在访客未被拉黑时显示，用于工单式关闭/重新开启对话（同步开关话题并通知访客），结单中的人行上会挂「🔒 已结单」徽标。「🚫 拉黑 / ✅ 除黑」与 /ban、/unban 同一套拉黑：拉黑后他再发来的新消息会被立即删掉；除黑时他会收到一条除黑通知。设为信任的人行上会挂「🤝 已信任」徽标，拉黑中的人挂「已拉黑」徽标。</li>
+      <li><b class=\"k\">对某个人操作：</b>每行的按钮按对方当前的状态显示，用不上的就不出现。「备注」和「删除」一直都在：「备注」写一句只有管理员看得到的话，会同步显示到他的资料卡上；「删除」里“仅删除记录”只删机器人这边的档案，话题和聊天记录都不动，“连话题、私聊一起清空”会连群里的话题、和访客与机器人私聊里的聊天副本一起清掉，私聊里的欢迎消息、验证卡与熔断回复卡也一并删掉，私聊里 48 小时前的消息删不掉，清完会报告条数。有话题时还有「话题」，一键跳到话题群里和他的对话；访客设置了公开 @用户名 时还有「👤 私聊」，一键打开对方对话框。待验证访客发过首条消息（非 /start）时，卡片上还会展示首条消息预览方便判断来意。「重置验证」（让他重新验证）只在对方已验证时出现：还没验证的人点它没有意义，还可能误伤他没用掉的通行证，所以不显示。「🎫 通行证」只在对方还没通过验证、没有被你拉黑、也没有拉黑机器人时出现：给他发一张一次性通行证，他点开确认即可通过。发完通行证后，他那一行会出现「🎫 已发证 · 剩 N 分钟」徽标，按钮变成「🎫 重新发放」，他用证通过后徽标自动消失。「🤝 信任」只有一个信任开关：免验证、免转发限流、免类型过滤、免超时清理，见「验证」一节；关键词自动拉黑对他同样无效。对方已被你拉黑时要先除黑才能设信任，所以拉黑中又还没设信任的人不显示这颗按钮；已经设了信任的人，仍可点「↩️ 取消信任」收回。「🔒 结单 / 🔓 重开」在访客未被拉黑时显示，用于工单式关闭/重新开启对话（同步开关话题并通知访客），结单中的人行上会挂「🔒 已结单」徽标。「🚫 拉黑 / ✅ 除黑」与 /ban、/unban 同一套拉黑：拉黑后他再发来的新消息会被立即删掉；除黑时他会收到一条除黑通知。设为信任的人行上会挂「🤝 已信任」徽标，拉黑中的人挂「已拉黑」徽标。</li>
       <li><b class=\"k\">统计页：</b>总览一排十个数字，排在前面的是和列表筛选对应的五个：访客总数、已验证、待验证、已拉黑、被拉黑，后面是未开始、已信任、已结单、建有专属话题的人数和没用掉的通行证数；再往下是过去 24 小时、7 天、30 天分别新增了多少人、多少人活跃（活跃还分新客和老客）、收发了多少条消息。这十个数字都能点：前五个点开会直接切到访客列表并选中对应筛选；后五个在列表里没有单独的筛选，点开会整页推入一个只属于这批人的名单页——顶部是返回箭头、人群名和紧跟在名字后面的人数，名单上方有和访客列表同一条排序栏（按最后活跃或首次来访、正序或倒序），两边共用一份排序设置：在这边改了排序，回到访客列表也是这个顺序，反过来也一样；点返回箭头回到统计页。提醒一句：消息量是按转发记录数的，系统只留最近 90 天，所以统计最多往前看 90 天。</li>
     </ul>
   </section>
@@ -26013,6 +26147,11 @@ ${GEEK_THEME_SYNC_SCRIPT}
   .cf .b { background: var(--gk-danger-bg); color: var(--gk-danger-text); border-color: var(--gk-danger-border); }
   .cf .c { background: var(--gk-surface-2); color: var(--gk-text); border-color: var(--gk-border); }
   .note { margin-top: 9px; padding: 7px 10px; border-radius: 10px; background: var(--gk-surface-2); border-left: 3px solid var(--gk-brand); font-size: 13px; color: var(--gk-text); white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+  .fmsg { margin-top: 9px; padding: 8px 10px; border-radius: 10px; background: var(--gk-surface-2); border: 1px solid var(--gk-pend-border); border-left: 3px solid var(--gk-pend-text); font-size: 13px; color: var(--gk-text); line-height: 1.5; }
+  .fmsg-hd { font-size: 11.5px; font-weight: 600; color: var(--gk-pend-text); margin-bottom: 3px; }
+  .fmsg-body { white-space: pre-wrap; word-break: break-word; }
+  .fmsg-body.clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .fmsg-toggle { display: inline-block; margin-top: 4px; padding: 0; border: 0; background: transparent; color: var(--gk-brand-text); font-size: 12px; font-weight: 600; cursor: pointer; }
   .ntb { background: var(--gk-surface-2); color: var(--gk-text); border-color: var(--gk-border); }
   .ne { margin-top: 9px; display: none; }
   .ne.open { display: block; }
@@ -26196,7 +26335,7 @@ var PAGE = 15;
 // 否则往自己 postMessage 永远等不到回执、每击白
 // 等 600ms 才走兜底。
 var topicLinkSeq = 0;
-function openTopicLink(url, btn) {
+function openTopicLink(url, btn, failMsg) {
   var inShell = window.parent !== window;
   if (!inShell) {
     if (window.Telegram && Telegram.WebApp && Telegram.WebApp.openTelegramLink) Telegram.WebApp.openTelegramLink(url);
@@ -26216,7 +26355,7 @@ function openTopicLink(url, btn) {
   function fallback() {
     var w = null;
     try { w = window.open(url, '_blank'); } catch (e) {}
-    if (!w) toast('打开话题失败，请重试');
+    if (!w) toast(failMsg || '打开话题失败，请重试');
   }
   function onAck(ev) {
     if (!ev || ev.origin !== location.origin) return;
@@ -26790,6 +26929,31 @@ function render() {
     t.textContent = '最近活跃 ' + fmt(u.updated_at);
     sub2.appendChild(t);
     card.appendChild(sub2);
+    if (u.state === 'pending_verification' && u.firstMsg) {
+      var fm = document.createElement('div');
+      fm.className = 'fmsg';
+      var fmHd = document.createElement('div');
+      fmHd.className = 'fmsg-hd';
+      fmHd.textContent = '💬 首条消息';
+      fm.appendChild(fmHd);
+      var fmBody = document.createElement('div');
+      var fmLong = u.firstMsg.length > 60 || u.firstMsg.indexOf('\\n') !== -1;
+      fmBody.className = 'fmsg-body' + (fmLong ? ' clamp' : '');
+      fmBody.textContent = u.firstMsg;
+      fm.appendChild(fmBody);
+      if (fmLong) {
+        var fmBtn = document.createElement('button');
+        fmBtn.type = 'button';
+        fmBtn.className = 'fmsg-toggle';
+        fmBtn.textContent = '展开全文';
+        fmBtn.onclick = function () {
+          var exp = fmBody.classList.toggle('clamp');
+          fmBtn.textContent = exp ? '展开全文' : '收起';
+        };
+        fm.appendChild(fmBtn);
+      }
+      card.appendChild(fm);
+    }
     if (u.note) {
       var nd = document.createElement('div');
       nd.className = 'note';
@@ -26853,6 +27017,15 @@ function render() {
       };
       ops.appendChild(jb);
     }
+    if (u.username && /^[A-Za-z0-9_]{5,32}$/.test(u.username)) {
+      var dmb = document.createElement('button');
+      dmb.className = 'ntb';
+      dmb.textContent = '👤 私聊';
+      dmb.onclick = function () {
+        openTopicLink('https://t.me/' + encodeURIComponent(u.username), dmb, '打开私聊失败，请重试');
+      };
+      ops.appendChild(dmb);
+    }
     if (u.state !== 'verified' && u.state !== 'blocked' && !u.botblocked) {
       var pb = document.createElement('button');
       pb.className = 'ntb';
@@ -26888,7 +27061,7 @@ function render() {
         if (d.ok) {
           u.trusted = !tOn;
           u.exempt = u.trusted;
-          if (u.trusted) { u.state = 'verified'; u.passExp = 0; }
+          if (u.trusted) { u.state = 'verified'; u.passExp = 0; u.firstMsg = ''; }
           toast(u.trusted ? '已设为信任，对方已通过验证' : '已取消信任');
           render();
         } else toast('操作失败：' + (d.error || ''));
