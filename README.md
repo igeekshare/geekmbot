@@ -76,77 +76,46 @@
 
 ## 🖼️ 界面预览
 
-<table>
-  <tr>
-    <td align="center" width="25%">
-      <img src="docs/images/miniapp.png" alt="主小程序（三页合一）" width="100%" />
-      <br /><sub><b>主小程序（三页合一）</b></sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/images/visitor-list.png" alt="访客列表" width="100%" />
-      <br /><sub><b>网页版访客列表</b></sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/images/panel.png" alt="网页管理台" width="100%" />
-      <br /><sub><b>网页管理台</b></sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/images/stats.png" alt="数据统计" width="100%" />
-      <br /><sub><b>数据统计总览</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="25%">
-      <img src="docs/images/topic-chat.png" alt="话题内接待" width="100%" />
-      <br /><sub><b>话题内双向接待</b></sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/images/topics.png" alt="话题列表" width="100%" />
-      <br /><sub><b>备注前缀话题列表</b></sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/images/stats-level2.png" alt="统计二级名单页" width="100%" />
-      <br /><sub><b>统计下钻二级名单</b></sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/images/main-menu.png" alt="机器人主菜单" width="100%" />
-      <br /><sub><b>管理员主菜单</b></sub>
-    </td>
-  </tr>
-</table>
+管理员专属三页合一主小程序（**GEEK CONSOLE**，支持深浅双主题），一站式完成访客接待、首条消息广告甄别、数据统计与后台配置。
 
-<details>
-<summary><b>🔎 展开查看更多截图（Turnstile 验证 / 一次性通行证 / 服务熔断）</b></summary>
-<br />
 <table>
   <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/verify-chat.png" alt="验证提示消息" width="100%" />
-      <br /><sub><b>私聊验证引导卡</b></sub>
+    <td align="center" width="25%">
+      <img src="docs/images/visitor-verified.jpg" alt="已验证访客列表与快捷操作" width="100%" />
+      <br /><sub><b>访客列表 · 快捷操作</b><br />备注 / 话题 / 私聊 / 结单 / 拉黑</sub>
     </td>
-    <td align="center" width="50%">
-      <img src="docs/images/verify-page.png" alt="Turnstile 验证页" width="100%" />
-      <br /><sub><b>Cloudflare Turnstile 验证页</b></sub>
+    <td align="center" width="25%">
+      <img src="docs/images/visitor-pending.jpg" alt="待验证首条消息预览与广告拦截" width="100%" />
+      <br /><sub><b>待验证预览 · 拦截广告</b><br />首条消息甄别与通行证签发</sub>
     </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/pass-chat.png" alt="通行证消息" width="100%" />
-      <br /><sub><b>一次性通行证私聊下发</b></sub>
+    <td align="center" width="25%">
+      <img src="docs/images/stats-overview.jpg" alt="数据统计与访客总览" width="100%" />
+      <br /><sub><b>数据统计 · 下钻总览</b><br />多维访客状态与新增趋势</sub>
     </td>
-    <td align="center" width="50%">
-      <img src="docs/images/pass-page.png" alt="通行证确认页" width="100%" />
-      <br /><sub><b>通行证核验确认页</b></sub>
+    <td align="center" width="25%">
+      <img src="docs/images/stats-quota.jpg" alt="消息量统计与 Cloudflare 免费额度进度条" width="100%" />
+      <br /><sub><b>消息量 · CF 免费额度</b><br />Workers 与 D1 实时余量监控</sub>
     </td>
   </tr>
   <tr>
-    <td align="center" colspan="2">
-      <img src="docs/images/pause.png" alt="服务熔断" width="48%" />
-      <br /><sub><b>一键服务熔断与定时恢复</b></sub>
+    <td align="center" width="25%">
+      <img src="docs/images/panel-basic.jpg" alt="网页管理台基础配置与验证方式" width="100%" />
+      <br /><sub><b>管理台 · 基础与验证</b><br />欢迎语模板与四档验证切换</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/panel-filter.jpg" alt="管理台内容类型过滤" width="100%" />
+      <br /><sub><b>管理台 · 类型过滤</b><br />8 类媒体与转发消息按需开关</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/panel-keywords.jpg" alt="管理台屏蔽关键词与自动回复" width="100%" />
+      <br /><sub><b>管理台 · 关键词与回复</b><br />正则拦截阈值与自动回复规则</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/panel-security.jpg" alt="管理台安全审计与失效话题巡检" width="100%" />
+      <br /><sub><b>管理台 · 安全与审计</b><br />分权链接吊销与失效话题巡检</sub>
     </td>
   </tr>
 </table>
-</details>
 
 ---
 
