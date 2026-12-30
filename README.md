@@ -17,6 +17,7 @@
   <img src="https://img.shields.io/badge/Version-v1.8.1-D43B34?style=flat-square" alt="Version" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Server-Zero%20Cost-10B981?style=flat-square" alt="Zero Server Cost" />
+  <a href="https://nodegram.cc/?utm_source=github&utm_medium=readme&utm_campaign=geekmbot"><img src="https://img.shields.io/badge/TG%20%E9%A2%91%E9%81%93%E5%AF%BC%E8%88%AA-Nodegram.cc-26A5E4?style=flat-square&logo=telegram&logoColor=white" alt="Nodegram.cc" /></a>
 </p>
 
 <p>
@@ -27,6 +28,7 @@
   <a href="#-功能全景">功能全景</a> •
   <a href="#-命令速查">命令速查</a> •
   <a href="#-常见问题">常见问题</a> •
+  <a href="#-生态推荐">生态推荐</a> •
   <a href="#-鸣谢">鸣谢</a> •
   <a href="#-开源许可">开源许可</a>
 </p>
@@ -345,6 +347,22 @@ curl -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/setWebhook" \
 不等于。默认策略（`reopen`）下未拉黑访客发消息时会自动重开话题；如需将关闭话题联动为工单结单，可在网页管理台切换为「关闭即结单」（`close_chat`）。彻底禁止发消息请使用 `/ban` 或拉黑开关。
 
 </details>
+
+---
+
+## 🧭 生态推荐
+
+<p>
+  <a href="https://nodegram.cc/?utm_source=github&utm_medium=readme&utm_campaign=geekmbot">
+    <img src="docs/images/nodegram.jpg" alt="Nodegram — 发现值得长期关注的 Telegram 中文频道" width="100%" />
+  </a>
+</p>
+
+> **[Nodegram (nodegram.cc)](https://nodegram.cc/?utm_source=github&utm_medium=readme&utm_campaign=geekmbot)** — 同样由本项目作者维护的 **Telegram 优质中文频道导航与发现平台**
+>
+> - **精选分类**：聚焦 AI、独立开发、科技数码、出海、SaaS、投资理财等高质量信息源。
+> - **数据驱动**：基于真实活跃度、增长趋势与质量评分筛选频道，拒绝低质营销号。
+> - **快捷检索与收录**：支持按频道名、`@username`、`t.me` 链接与 `Cmd/Ctrl + K` 秒搜；如果你也在运营自己的 TG 频道，欢迎前来浏览或提交收录 👉 [nodegram.cc](https://nodegram.cc/?utm_source=github&utm_medium=readme&utm_campaign=geekmbot)
 
 ---
 
