@@ -24,6 +24,7 @@
   <a href="#-核心亮点">核心亮点</a> •
   <a href="#-界面预览">界面预览</a> •
   <a href="#-架构一览">架构一览</a> •
+  <a href="#agent-install">AI 一键安装</a> •
   <a href="#-快速部署">快速部署</a> •
   <a href="#-功能全景">功能全景</a> •
   <a href="#-命令速查">命令速查</a> •
@@ -135,19 +136,91 @@ flowchart LR
 
 ## 🚀 快速部署
 
-全程可通过 **Cloudflare Dashboard 网页界面** 完成，无需本地环境或绑定信用卡。部署完成后可在机器人内随时打开内置 **📖 新手引导** 查阅详细用法。
+支持 **AI Agent 全自动部署**（推荐，复制提示词即可完成）与 **Cloudflare Dashboard 网页手动部署**（零本地环境、无需绑定信用卡）两种方式。部署完成后可在机器人内随时打开内置 **📖 新手引导** 查阅详细用法。
 
-### 1. 准备机器人与管理群
+<a id="agent-install"></a>
+
+### 🤖 方式一：AI Agent 一键安装（推荐）
+
+如果你正在使用 **Codex**、**反重力（Antigravity）** 或 **Claude Code**，只需提前准备好以下信息（本地需有 Node.js 与 Cloudflare 账号），将下方提示词完整复制发送给 Agent，即可自动完成「拉取代码 → 登录 Cloudflare → 创建 D1 → 部署 Worker → 写入 Secret → 注册并校验 Webhook」全流程：
+
+| 支持的 AI Agent | 使用方式 | 说明 |
+| :--- | :--- | :--- |
+| **Codex**（OpenAI Codex CLI / App） | 新建会话或终端运行 `codex`，直接粘贴下方提示词 | 全程自动执行 `wrangler` 与 `curl` 命令并交互收集参数 |
+| **反重力**（Google Antigravity） | 新建对话直接粘贴下方提示词 | 自动通过终端完成部署，需要 Cloudflare 网页授权时可配合浏览器平滑完成 |
+| **Claude Code**（Anthropic） | 终端运行 `claude` 或在 IDE 侧栏新建会话，直接粘贴下方提示词 | 自动校验环境、生成本地部署配置、安全写入机密并验证 Webhook |
+
+> **部署前准备**：
+> 1. 在 [@BotFather](https://t.me/BotFather) 创建机器人获取 `BOT_TOKEN`；
+> 2. 获取主管理员的 Telegram 纯数字 ID（`ADMIN_IDS`）；
+> 3. 新建群组并**先开启「话题（Topics）」**，拉入机器人设为管理员（授予**管理话题、删除消息、置顶消息**权限），获取群 ID（以 `-100` 开头）。
+
+点击代码块右上角一键复制，直接发给 **Codex / 反重力 / Claude Code**：
+
+```text
+请帮我部署开源 Telegram 双向私聊机器人 geekmbot（仓库：https://github.com/igeekshare/geekmbot.git）到我的 Cloudflare 账号（Cloudflare Workers + D1）。
+你可以通过终端命令（git、node/npx wrangler、curl 等）自动完成全流程部署，请严格按以下步骤执行：
+
+1. 检查环境与登录状态
+   - 检查本机 node、npx、curl、git 是否可用。
+   - 运行 `npx wrangler whoami` 检查 Cloudflare 登录态；如果未登录，请引导我执行 `npx wrangler login` 完成 OAuth 授权后再继续。
+
+2. 向我收集部署参数（不要猜测或编造）
+   - 必填参数：
+     - `BOT_TOKEN`（Telegram Bot Token）
+     - `ADMIN_IDS`（主管理员纯数字 ID，多个用英文逗号分隔）
+     - `ADMIN_GROUP_ID`（已开启「话题 Topics」的超级群 ID，必须以 `-100` 开头，且机器人已是群管理员并拥有管理话题、删除消息、置顶消息权限）
+   - 可选参数（先询问我是否需要配置，不需要则跳过）：
+     - Cloudflare Turnstile 密钥（`TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET_KEY`）
+     - 一键自更新与额度进度条（`CF_API_TOKEN`、`CF_ACCOUNT_ID`、`CF_WORKER_ID`）
+     - 自定义域名 `PUBLIC_URL` 或独立签名密钥 `LINK_SECRET`
+   - 自动生成一个 >=32 字符的高强度随机字符串作为 `WEBHOOK_SECRET`（如使用 `openssl rand -hex 24`），不要让我手动输入弱口令。
+
+3. 拉取代码并创建 D1 数据库
+   - 克隆 `https://github.com/igeekshare/geekmbot.git` 到本地目录（如 `geekmbot`），确认 `worker.js` 存在。
+   - 执行 `npx wrangler d1 create geekmbot-db` 创建 D1 数据库（若同名已存在可询问我复用或换名），记录返回的 `database_id`。（无需手动建表，首次运行自动建表与迁移。）
+
+4. 生成本地部署配置并部署 Worker
+   - 在本地生成独立部署文件 `wrangler.local.toml`（不要提交到 Git），包含：
+     - `name = "geekmbot"`（如 Worker 名已被占用则换名）
+     - `main = "worker.js"`
+     - `compatibility_date = "2025-01-01"`
+     - `[[d1_databases]]` 块：`binding = "TG_BOT_DB"`（绑定名必须严格为 `TG_BOT_DB`）、`database_name` 与 `database_id`
+     - `[vars]` 块：写入 `ADMIN_IDS`、`ADMIN_GROUP_ID` 以及我选择配置的非敏感文本变量（如 `TURNSTILE_SITE_KEY`、`PUBLIC_URL`、`CF_ACCOUNT_ID`、`CF_WORKER_ID`）
+   - 先执行 `npx wrangler deploy -c wrangler.local.toml` 创建并部署 Worker，记录实际访问域名（`https://<worker>.workers.dev` 或自定义 `PUBLIC_URL`）。
+   - 再使用 `npx wrangler secret put <KEY> -c wrangler.local.toml` 通过标准输入静默写入机密变量：`BOT_TOKEN`、`WEBHOOK_SECRET`（以及我选择配置的可选 Secret：`TURNSTILE_SECRET_KEY`、`LINK_SECRET`、`CF_API_TOKEN`），不要在终端或回复中明文回显任何 Token 或密钥。
+
+5. 注册并校验 Telegram Webhook（关键步骤）
+   - 调用 `https://api.telegram.org/bot<BOT_TOKEN>/setWebhook`，参数如下：
+     - `url`: `https://<实际Worker域名>/webhook`
+     - `secret_token`: `<生成的WEBHOOK_SECRET>`
+     - `allowed_updates`: `["message","edited_message","callback_query","message_reaction","my_chat_member","chat_member"]`
+   - 调用 `getWebhookInfo` 核验 Webhook URL 已生效且无 `last_error_message`。
+
+6. 安全收尾与交付
+   - 确认 `wrangler.local.toml` 未被纳入 Git 暂存区，不在对话中泄露任何敏感密钥。
+   - 向我汇报部署结果（Worker 地址、D1 数据库名、Webhook 校验状态），并提示我：
+     1) 用主管理员账号私聊机器人发送 `/start` 唤出主菜单，左下角会自动挂载「管理台」小程序入口；
+     2) 如果未配置 Turnstile，请进入管理台将默认验证方式切换为「顺序点击」「随机选择题」或「静态问答」。
+```
+
+---
+
+### ☁️ 方式二：Cloudflare Dashboard 手动部署
+
+全程可通过 **Cloudflare Dashboard 网页界面** 完成，无需本地环境或绑定信用卡。
+
+#### 1. 准备机器人与管理群
 1. 在 [@BotFather](https://t.me/BotFather) 执行 `/newbot` 创建机器人并保存 `BOT_TOKEN`。
 2. 新建一个 Telegram 群组，**先在群设置中开启「话题（Topics）」**，再将机器人拉入群并设为管理员，至少授予 **管理话题**、**删除消息**、**置顶消息** 三项权限。
 3. 获取管理员数字用户 ID，以及该话题超级群的群 ID（以 `-100` 开头）。
 
-### 2. 创建 D1 数据库并部署 Worker
+#### 2. 创建 D1 数据库并部署 Worker
 1. 在 Cloudflare Dashboard 进入 **存储和数据库 → D1**，创建一个数据库（如 `geekmbot-db`）。**无需手动建表**，首次运行自动建表与迁移。
 2. 进入 **Workers 和 Pages → 创建 Worker**，将 [`worker.js`](worker.js) 完整粘贴并部署，记下 Worker 域名（如 `https://xxx.workers.dev`）。
 3. 在 Worker 的 **设置 → 绑定** 中添加 D1 绑定，变量名称必须严格填为 `TG_BOT_DB`。
 
-### 3. 配置环境变量
+#### 3. 配置环境变量
 
 在 Worker 的 **设置 → 变量和机密** 中按需添加：
 
@@ -166,7 +239,7 @@ flowchart LR
 | `CF_WORKER_ID` | ⬜ | Text | 一键自更新：目标 Worker 名称 / ID |
 | `CF_API_TOKEN` | ⬜ | Secret | 一键自更新：使用「编辑 Cloudflare Workers」模板创建的 API Token（追加 `Account Analytics: Read` 权限后，可在数据统计页查看 Cloudflare 免费额度剩余进度条） |
 
-### 4. 注册 Webhook（关键步骤）
+#### 4. 注册 Webhook（关键步骤）
 
 > ⚠️ Webhook 路径固定为 `/webhook`，必须携带 `secret_token` 与完整 6 项 `allowed_updates`，否则编辑同步、表情反应、拉黑提醒或成员看门狗将不生效。建议在终端执行，避免将 Token 留在浏览器历史记录中。
 
@@ -180,13 +253,13 @@ curl -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/setWebhook" \
 
 返回 `{"ok":true,"result":true}` 即成功，可执行 `curl "https://api.telegram.org/bot$TG_BOT_TOKEN/getWebhookInfo"` 自查状态。随后用主管理员账号**私聊机器人**发送 `/start` 即可唤出主菜单。
 
-### 5. 使用主小程序入口（自动注册，无需配置 Main App）
+#### 5. 使用主小程序入口（自动注册，无需配置 Main App）
 
 部署完成且机器人收到首次请求（或主管理员私聊发送 `/start`）后，Worker 会自动调用 `setChatMenuButton` **仅在主管理员的私聊输入框左下角**挂载常驻「管理台」按钮，一键打开 `/app` 三页合一主小程序；访客侧保持普通对话界面，不会看到「打开」按钮。
 
 > **提示**：如果你此前在 [@BotFather](https://t.me/BotFather) 中手动配置过全局 `Main App`（`/mybots` → 选择机器人 → `Bot Settings` → `Main App`），Telegram 会向所有访客在聊天列表显示「打开」按钮，建议在 BotFather 中将其停用或移除。即便保留，普通访客误点进入 `/app` 后也会看到简洁的状态提示与「返回聊天」按钮，不会暴露后台页签或弹出报错。
 
-### 6. 升级版本
+#### 6. 升级版本
 
 - **一键自更新**：已配置 `CF_*` 变量时，在主菜单点击「🔄 检查更新」即可一键升级与自动自检回滚。
 - **手动升级**：直接用最新版 [`worker.js`](worker.js) 覆盖 Worker 代码部署即可，D1 数据库自动幂等迁移，历史数据完整保留。
